@@ -56,6 +56,25 @@ Textual conflict freedom is not treated as proof of runtime compatibility. The r
 real staging failures that merged cleanly but used incompatible cereal services, Cap'n Proto
 fields, manager arguments, and prebuilt Params metadata. The PR remains a manual safety gate.
 
+## Checking a candidate against your own drives
+
+CI proves the stack builds and its tests pass. Before installing a rebase, these replay the car's
+own recent drives through the candidate on a laptop, with no device involved. Build the candidate
+tree natively (`uv sync`, `scons`), copy a few routes' rlogs and `/data/params/d` (skip
+`CarParams*`, which carry the VIN, and anything secret), then run them with that tree's venv and
+`PYTHONPATH=<tree>:<tree>/opendbc_repo`:
+
+- `tools/replay_safety_route.py <routes dir> <route>`: whole route through the candidate's panda
+  safety. Expect zero invalid rx and no redundancy fault. Rerun with the running build's tree on
+  `PYTHONPATH` to tell a new blocked message from one that was already there.
+- `tools/replay_drive_compare.py <route>--0/rlog.zst ... --car-params <dir>`: card, controlsd, and
+  selfdrived in a closed loop with your settings, diffed against what the car did. Start at
+  segment 0 (MADS only engages on the main-cruise press). Everything parsed from CAN should be
+  bit-exact. Engagement, events, and alerts should match within a frame or two. Steering torque is
+  where controller changes show up, so it is reported per speed band.
+- `tools/check_param_upgrade.py <params dir> <rlog>`: the candidate's param migration on a copy of
+  your settings, plus whether torqued keeps the learned Self-Tune cache.
+
 ## Contents
 
 - `patches/`: ordered customization patches.
