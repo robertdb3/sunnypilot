@@ -32,14 +32,16 @@ as current so the daily updater does not create provenance-only churn.
 
 1. Fetches `sunnypilot/sunnypilot:staging`.
 2. Requires the upstream `prebuilt` marker used by installable comma 3X snapshots.
-3. Applies patches `0001` through `0006`, the narrow prebuilt Params compatibility port, then
-   patches `0008` through `0020`, in the order `apply_candidate.sh` lists. (`0007` was retired once
-   upstream fixed the same defect; see symptom 12 in the runbook.)
+3. Applies patches `0001`, `0002`, `0004`–`0006`, the narrow prebuilt Params compatibility port, then
+   `0008`, `0017`, `0018` and `0020`, in the order `apply_candidate.sh` lists. (`0007`, `0009` and
+   `0019` were retired once upstream or AGNOS did the same thing; the 3D scene, `0003`, `0010`, `0011`,
+   `0015` and `0016`, is out of the build until it is ported to the software renderer. See symptoms 12
+   and 19 in the runbook.)
 4. Rejects patch conflicts and whitespace errors.
 5. Rejects changes to driver monitoring, excessive-actuation checks, `opendbc/safety/`, panda,
    AGNOS, upstream license files, or stock cereal schemas. The one exception is blended
-   longitudinal (`0020`). It may change the preglobal safety mode, its tests, and the panda firmware
-   built from them, and nothing else under those paths. `build_panda_firmware.sh` rebuilds that
+   longitudinal (`0020`). It may change the preglobal safety mode, the safety state structs in
+   `declarations.h`, its tests, and the panda firmware built from them, and nothing else under those paths. `build_panda_firmware.sh` rebuilds that
    firmware only after reproducing upstream's shipped firmware byte for byte.
 6. Runs the focused regression suite and compiles every changed Python file. When safety code
    changed, it also runs opendbc's full safety suite with 100% line coverage and MISRA
@@ -53,6 +55,25 @@ as current so the daily updater does not create provenance-only churn.
 Textual conflict freedom is not treated as proof of runtime compatibility. The runbook documents
 real staging failures that merged cleanly but used incompatible cereal services, Cap'n Proto
 fields, manager arguments, and prebuilt Params metadata. The PR remains a manual safety gate.
+
+## Checking a candidate against your own drives
+
+CI proves the stack builds and its tests pass. Before installing a rebase, these replay the car's
+own recent drives through the candidate on a laptop, with no device involved. Build the candidate
+tree natively (`uv sync`, `scons`), copy a few routes' rlogs and `/data/params/d` (skip
+`CarParams*`, which carry the VIN, and anything secret), then run them with that tree's venv and
+`PYTHONPATH=<tree>:<tree>/opendbc_repo`:
+
+- `tools/replay_safety_route.py <routes dir> <route>`: whole route through the candidate's panda
+  safety. Expect zero invalid rx and no redundancy fault. Rerun with the running build's tree on
+  `PYTHONPATH` to tell a new blocked message from one that was already there.
+- `tools/replay_drive_compare.py <route>--0/rlog.zst ... --car-params <dir>`: card, controlsd, and
+  selfdrived in a closed loop with your settings, diffed against what the car did. Start at
+  segment 0 (MADS only engages on the main-cruise press). Everything parsed from CAN should be
+  bit-exact. Engagement, events, and alerts should match within a frame or two. Steering torque is
+  where controller changes show up, so it is reported per speed band.
+- `tools/check_param_upgrade.py <params dir> <rlog>`: the candidate's param migration on a copy of
+  your settings, plus whether torqued keeps the learned Self-Tune cache.
 
 ## Contents
 

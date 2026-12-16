@@ -120,6 +120,33 @@ should feel much the same, because the feedforward term is near zero there eithe
 improve but the car still wanders slightly on straights, that is friction, which Self-Tune fits
 separately.
 
+## Upstream change in the AGNOS 20.8 rebase: the jerk-aware controller's PID
+
+With **Torque Control Tune** at 0.0 (v0) and **Lateral Jerk Torque Controller** on, which is this
+car's setup, the final steer command comes from sunnypilot's torque extension. Up to the build the
+car ran before the rebase, that extension borrowed v0's own PID object (`self._pid = pid` in
+`latcontrol_torque_ext.py`). It ran a torque-space error through v0's speed-scheduled gain:
+`KP_INTERP` is 250 at 1 m/s, 65 at 2 m/s, 11.5 at 5 m/s, and 1.0 only from 30 m/s up. Below
+walking-to-jogging speed that pinned the command and flipped it between full left and full right.
+sunnypilot #2125 (merged 2026-12-03, "not road tested yet" in its description) gives the
+extension its own PID: flat KP 1.0, KI 0.3, clamped to the steer limit.
+
+Replaying this car's drive 00000161 (8 minutes, parking lot to 65 mph, 42k engaged frames) through
+the rebased build with this car's settings, the command actually sent:
+
+| Speed | Mean abs torque old / new | Time at the limit old / new | Correlation |
+|---|---|---|---|
+| under 13 mph | 0.348 / 0.239 | 14.9% / 8.4% | 0.78 |
+| 13-34 mph | 0.213 / 0.241 | 4.7% / 5.5% | 0.97 |
+| 34-56 mph | 0.142 / 0.155 | 0% / 0% | 0.98 |
+| over 56 mph | 0.196 / 0.209 | 0.3% / 0.3% | 0.99 |
+
+So: calmer in parking lots and stop-and-go creeping, and about the same at speed, a few percent
+firmer on average. Engagement, desired curvature, and every non-steering message were identical.
+If low-speed steering now feels too soft (slow to follow a tight low-speed curve), this change is
+why, not the rebase. Self-Tune's learned values carry over unchanged (torqued's cache key and
+version are the same), so nothing restarts.
+
 ## Rough guide to what the numbers do
 
 - **Lateral Acceleration Factor** — how much lateral acceleration the car produces per unit of

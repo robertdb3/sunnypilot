@@ -1,5 +1,5 @@
 diff --git a/openpilot/cereal/custom.capnp b/openpilot/cereal/custom.capnp
-index a10db6f..086d1f3 100644
+index 0c38c45..d453db8 100644
 --- a/openpilot/cereal/custom.capnp
 +++ b/openpilot/cereal/custom.capnp
 @@ -70,11 +70,27 @@ struct LeadData {
@@ -30,8 +30,7 @@ index a10db6f..086d1f3 100644
  
    enum AudibleAlert {
      none @0;
-@@ -356,7 +372,9 @@ struct OnroadEventSP @0xda96579883444c35 {
-     speedLimitPending @22;
+@@ -364,6 +380,8 @@ struct OnroadEventSP @0xda96579883444c35 {
      e2eChime @23;
      laneChangeRoadEdge @24;
      bigModelReady @25;
@@ -41,20 +40,20 @@ index a10db6f..086d1f3 100644
  }
  
 diff --git a/openpilot/common/params_keys.h b/openpilot/common/params_keys.h
-index aca2b9b..deaf117 100644
+index 5b55773..2cd1be3 100644
 --- a/openpilot/common/params_keys.h
 +++ b/openpilot/common/params_keys.h
-@@ -186,6 +186,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
+@@ -198,6 +198,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
+     {"ShowAdvancedControls", {PERSISTENT | BACKUP, BOOL, "0"}},
      {"ShowTurnSignals", {PERSISTENT | BACKUP, BOOL, "0"}},
      {"MapPanel", {PERSISTENT | BACKUP, BOOL, "0"}},
-     {"Scene3D", {PERSISTENT | BACKUP, BOOL, "0"}},
 +    {"RecklessWatch", {PERSISTENT | BACKUP, BOOL, "0"}},
 +    {"RecklessWatchThresholdMph", {PERSISTENT | BACKUP, INT, "82"}},
      {"MapPanelZoom", {PERSISTENT | BACKUP, INT, "1"}},
      {"StandstillTimer", {PERSISTENT | BACKUP, BOOL, "0"}},
      {"TrueVEgoUI", {PERSISTENT | BACKUP, BOOL, "0"}},
 diff --git a/openpilot/selfdrive/selfdrived/selfdrived.py b/openpilot/selfdrive/selfdrived/selfdrived.py
-index 6da3163..7895f98 100755
+index 48af846..cbe4656 100755
 --- a/openpilot/selfdrive/selfdrived/selfdrived.py
 +++ b/openpilot/selfdrive/selfdrived/selfdrived.py
 @@ -29,6 +29,7 @@ from openpilot.common.hardware import HARDWARE
@@ -65,7 +64,7 @@ index 6da3163..7895f98 100755
  from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
  from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
  from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-@@ -170,6 +171,11 @@ class SelfdriveD:
+@@ -174,6 +175,11 @@ class SelfdriveD:
      elif self.CP.passive:
        self.events.add(EventName.dashcamMode, static=True)
  
@@ -77,7 +76,7 @@ index 6da3163..7895f98 100755
      self.events_sp = EventsSP()
      self.events_sp_prev = []
  
-@@ -511,6 +517,8 @@ class SelfdriveD:
+@@ -524,6 +530,8 @@ class SelfdriveD:
      if CS.gearShifter == car.CarState.GearShifter.park and self.mads.enabled:
        self.events.remove(EventName.canBusMissing)
  
@@ -86,7 +85,7 @@ index 6da3163..7895f98 100755
      # Decrement personality on distance button press
      if self.CP.openpilotLongitudinalControl:
        if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
-@@ -584,6 +592,33 @@ class SelfdriveD:
+@@ -597,6 +605,33 @@ class SelfdriveD:
      self.AM.add_many(self.sm.frame, alerts + alerts_sp)
      self.AM.process_alerts(self.sm.frame, clear_event_types)
  
@@ -120,7 +119,7 @@ index 6da3163..7895f98 100755
    def publish_selfdriveState(self, CS):
      # selfdriveState
      ss_msg = messaging.new_message('selfdriveState')
-@@ -629,6 +664,13 @@ class SelfdriveD:
+@@ -642,6 +677,13 @@ class SelfdriveD:
      icbm.vTarget = self.icbm.v_target
      icbm.vCruiseCluster = self.icbm.v_cruise_cluster
  
@@ -135,10 +134,10 @@ index 6da3163..7895f98 100755
  
      self.pm.send('selfdriveStateSP', ss_sp_msg)
 diff --git a/openpilot/selfdrive/ui/sunnypilot/layouts/settings/visuals.py b/openpilot/selfdrive/ui/sunnypilot/layouts/settings/visuals.py
-index ae2a1d9..a1254f6 100644
+index ef1bcee..013057e 100644
 --- a/openpilot/selfdrive/ui/sunnypilot/layouts/settings/visuals.py
 +++ b/openpilot/selfdrive/ui/sunnypilot/layouts/settings/visuals.py
-@@ -7,6 +7,6 @@ See the LICENSE.md file in the root directory for more details.
+@@ -7,7 +7,7 @@ See the LICENSE.md file in the root directory for more details.
  from openpilot.common.params import Params
  from openpilot.selfdrive.ui.ui_state import ui_state
  from openpilot.system.ui.lib.multilang import tr, tr_noop
@@ -146,6 +145,7 @@ index ae2a1d9..a1254f6 100644
 +from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, multiple_button_item_sp, option_item_sp
  from openpilot.system.ui.widgets.scroller_tici import Scroller
  from openpilot.system.ui.widgets import Widget
+ 
 @@ -93,6 +93,15 @@ class VisualsLayout(Widget):
             "This displays what the car is currently doing, not what the planner is requesting."),
          None,
@@ -159,10 +159,10 @@ index ae2a1d9..a1254f6 100644
 +           "A driver aid, not legal advice: your car's speed will differ from an officer's radar."),
 +        None,
 +      ),
-       "Scene3D": (
-         lambda: tr("3D Driving Scene"),
-         tr("Replace the camera view with a rendered 3D scene: your car, the road, lane lines, "
-@@ -136,6 +145,17 @@ class VisualsLayout(Widget):
+       "MapPanel": (
+         lambda: tr("Map Panel"),
+         tr("Show a heading-up map in the corner of the driving screen. It is drawn from the offline " +
+@@ -128,6 +137,17 @@ class VisualsLayout(Widget):
        inline=False
      )
  
@@ -180,7 +180,7 @@ index ae2a1d9..a1254f6 100644
      self._map_panel_zoom = multiple_button_item_sp(
        title=lambda: tr("Map Panel Zoom"),
        description=lambda: tr("How much ground the map panel covers."),
-@@ -146,6 +166,7 @@ class VisualsLayout(Widget):
+@@ -138,6 +158,7 @@ class VisualsLayout(Widget):
      )
  
      items = list(self._toggles.values()) + [
@@ -189,7 +189,7 @@ index ae2a1d9..a1254f6 100644
        self._dev_ui_info,
        self._map_panel_zoom,
 diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py b/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
-index 09518e2..1a34b02 100644
+index 5c52d27..78a7d58 100644
 --- a/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
 +++ b/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
 @@ -10,6 +10,7 @@ from openpilot.common.constants import CV
@@ -223,7 +223,7 @@ index 09518e2..1a34b02 100644
 +    self.reckless_border.render(rect)
 diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/reckless_border.py b/openpilot/selfdrive/ui/sunnypilot/onroad/reckless_border.py
 new file mode 100644
-index 0000000..2a51ff5
+index 0000000..eed4a9a
 --- /dev/null
 +++ b/openpilot/selfdrive/ui/sunnypilot/onroad/reckless_border.py
 @@ -0,0 +1,64 @@
@@ -236,7 +236,7 @@ index 0000000..2a51ff5
 +
 +import math
 +
-+import pyray as rl
++import raylib_nb as rl
 +
 +from openpilot.selfdrive.ui import UI_BORDER_SIZE
 +from openpilot.selfdrive.ui.ui_state import ui_state
@@ -286,24 +286,24 @@ index 0000000..2a51ff5
 +
 +    b = UI_BORDER_SIZE
 +    x, y, w, h = int(rect.x), int(rect.y), int(rect.width), int(rect.height)
-+    # four bands rather than a filled rect, so the camera or 3D scene stays visible
++    # four bands rather than a filled rect, so the camera view stays visible
 +    rl.draw_rectangle(x, y, w, b, color)
 +    rl.draw_rectangle(x, y + h - b, w, b, color)
 +    rl.draw_rectangle(x, y + b, b, h - 2 * b, color)
 +    rl.draw_rectangle(x + w - b, y + b, b, h - 2 * b, color)
 diff --git a/openpilot/selfdrive/ui/sunnypilot/ui_state.py b/openpilot/selfdrive/ui/sunnypilot/ui_state.py
-index 7c6ec1f..ba3e3a0 100644
+index ae41c50..e3aa994 100644
 --- a/openpilot/selfdrive/ui/sunnypilot/ui_state.py
 +++ b/openpilot/selfdrive/ui/sunnypilot/ui_state.py
-@@ -55,6 +55,7 @@ class UIStateSP:
+@@ -66,6 +66,7 @@ class UIStateSP:
+     self.onroad_brightness_timer: int = 0
      self.onroad_brightness_timer_param: int = 0
      self.rainbow_path: bool = False
-     self.scene_3d: bool = False
 +    self.reckless_over: bool = False
      self.road_name_toggle: bool = False
      self.rocket_fuel: bool = False
      self.speed_limit_mode = None
-@@ -150,5 +151,7 @@ def update_params(self) -> None:
+@@ -170,6 +171,8 @@ class UIStateSP:
      if CP_SP_bytes is not None:
        self.CP_SP = messaging.log_from_bytes(CP_SP_bytes, custom.CarParamsSP)
        self.has_icbm = self.CP_SP.intelligentCruiseButtonManagementAvailable and self.params.get_bool("IntelligentCruiseButtonManagement")
@@ -311,6 +311,7 @@ index 7c6ec1f..ba3e3a0 100644
 +      self.reckless_over = bool(self.sm['selfdriveStateSP'].recklessWatch.over)
  
      self._enforce_constraints()
+     source = get_active_source(chestnut=self.chestnut_present, chestnut_active=self.chestnut_active,
 diff --git a/openpilot/sunnypilot/selfdrive/reckless_watch/__init__.py b/openpilot/sunnypilot/selfdrive/reckless_watch/__init__.py
 new file mode 100644
 index 0000000..2b444e0
@@ -834,7 +835,7 @@ index 0000000..b0bc512
 +    self._state = st
 +    return st
 diff --git a/openpilot/sunnypilot/selfdrive/selfdrived/events.py b/openpilot/sunnypilot/selfdrive/selfdrived/events.py
-index 3c010cc..906c289 100644
+index aee2627..304d1aa 100644
 --- a/openpilot/sunnypilot/selfdrive/selfdrived/events.py
 +++ b/openpilot/sunnypilot/selfdrive/selfdrived/events.py
 @@ -90,6 +90,24 @@ class EventsSP(EventsBase):
