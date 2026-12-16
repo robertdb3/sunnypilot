@@ -28,6 +28,9 @@ PROTECTED_EXACT = {
 # build_panda_firmware.sh. validate_candidate.sh holds these to opendbc's safety obligations and rebuilds
 # the firmware to prove it matches. Every other protected path stays closed.
 SAFETY_SOURCE_ALLOWED = {
+  # declarations.h: the redundant safety copies (safety_a/safety_b) compare whole structs, so the
+  # blend's camera history has to live in SafetyState rather than in file statics
+  "opendbc_repo/opendbc/safety/declarations.h",
   "opendbc_repo/opendbc/safety/modes/subaru_preglobal.h",
 }
 PROTECTED_ALLOWED = SAFETY_SOURCE_ALLOWED | {

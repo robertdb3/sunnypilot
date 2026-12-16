@@ -50,9 +50,14 @@ git -C "$WORK/sunnypilot" remote add origin https://github.com/sunnypilot/sunnyp
 git -C "$WORK/sunnypilot" fetch -q --depth=1 --filter=blob:none origin "$master"
 panda_sha=$(git -C "$WORK/sunnypilot" ls-tree FETCH_HEAD panda | awk '$2 == "commit" {print $3}')
 panda_url=$(git -C "$WORK/sunnypilot" show FETCH_HEAD:.gitmodules | git config -f - submodule.panda.url)
-git clone -q --filter=blob:none "$panda_url" "$WORK/panda"
-git -C "$WORK/panda" checkout -q "$panda_sha"
-if ! diff -r -q -x obj "$WORK/panda/board" "$WORK/upstream/panda/board"; then
+# Upstream builds panda from the repository root (its SConstruct calls SConscript('panda/SConscript')),
+# so source paths, and the __FILE__ strings asserts embed in the firmware, read panda/board/... A
+# minimal root SConstruct reproduces that layout; building inside panda/ gives ./board/... instead.
+mkdir -p "$WORK/root"
+echo "SConscript('panda/SConscript')" > "$WORK/root/SConstruct"
+git clone -q --filter=blob:none "$panda_url" "$WORK/root/panda"
+git -C "$WORK/root/panda" checkout -q "$panda_sha"
+if ! diff -r -q -x obj "$WORK/root/panda/board" "$WORK/upstream/panda/board"; then
   echo "error: panda $panda_sha's firmware sources differ from upstream's prebuilt snapshot" >&2
   exit 1
 fi
@@ -71,13 +76,13 @@ PY
   "comma-deps-gcc-arm-none-eabi==$gcc_version" "scons==$scons_version"
 
 build() {  # build <opendbc-root> <output-dir>
-  rm -rf "$WORK/panda/board/obj"
-  mkdir -p "$WORK/panda/board/obj"
+  rm -rf "$WORK/root/panda/board/obj"
+  mkdir -p "$WORK/root/panda/board/obj"
   # upstream builds without git metadata, so its version string reads DEV-unknown-DEBUG
-  (cd "$WORK/panda" && GIT_DIR=/nonexistent PATH="$WORK/venv/bin:$PATH" PYTHONPATH="$1" \
+  (cd "$WORK/root" && GIT_DIR=/nonexistent PATH="$WORK/venv/bin:$PATH" PYTHONPATH="$1" \
      "$WORK/venv/bin/scons" -j"$(nproc)" > "$WORK/scons.log" 2>&1) || { cat "$WORK/scons.log" >&2; exit 1; }
   rm -rf "$2"
-  cp -R "$WORK/panda/board/obj" "$2"
+  cp -R "$WORK/root/panda/board/obj" "$2"
 }
 
 build "$WORK/upstream/opendbc_repo" "$WORK/obj-upstream"

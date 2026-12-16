@@ -140,16 +140,16 @@ The patch order matters because later patches harden or correct earlier behavior
 |---|---|---|
 | `0001` | Make ACC main a latching lateral toggle | The stock preglobal controller re-pressed main whenever it saw main off, undoing the driver's press within about 50 ms. |
 | `0002` | Offline vector map inset | Reuses mapd's downloaded OSM geometry; avoids raster tiles, API keys, and network dependence. |
-| `0003` | Tesla-style 3D scene | Replaces the camera visualization when enabled; draws lanes, road edges, path, leads, and blind spots. |
+| ~~`0003`~~ | ~~Tesla-style 3D scene~~ | **Out of the build since 2026-12-16** (with `0010`, `0011`, `0015`, `0016`): upstream's UI now draws in software through `raylib_nb`, which has no 3D API. Awaiting a software-rendered port; see symptom 19. |
 | `0004` | Preglobal ICBM cruise-button output | Lets a valid speed limit adjust stock EyeSight's set speed through real button semantics. |
 | `0005` | Outback-specific torque anchor | Stops this heavier Outback from inheriting the Impreza's `1.067` lateral-acceleration factor; uses `2.0 / 0.2` as the learning anchor. |
 | `0006` | Virginia reckless-speed watch | Adds geofenced absolute and 20-over reminders, plus visual border and calibration tooling. |
 | prebuilt compatibility port | Register custom setting metadata without rebuilding unavailable native code | Keeps map/scene/watch settings usable across manager transitions on this prebuilt snapshot. |
 | ~~`0007`~~ | ~~Fix tinygrad acceleration contract~~ | **Retired 2026-08-17.** Corrected a scalar/tuple mismatch that broke model output and produced `posenet speed invalid` / `nan m/s`. Upstream fixed the same defect in `37d6dc5`, more completely; see symptom 12. |
 | `0008` | Fail-closed ICBM and main-button arbitration | Prevents ICBM from following the 90 mph planner fallback and preserves a physical driver main press over the cancel it causes. |
-| `0009` | Move `radard` and `plannerd` to CPU 6 | Isolates the planning chain from the custom UI load that saturated CPU 5 and caused low communication-rate alerts. |
-| `0010` | Fix the mirrored 3D frame and developer UI crashes | Corrects Forward/Right/Down model coordinates, tolerates both cereal *service* names, and avoids redundant model-array conversions. Trimmed on 2026-08-16: the `liveValid` field fallback was removed once upstream fixed that read at the source (symptom 11). |
-| `0011` | Refine the 3D scene | Temporal smoothing, far-field dissolve, scrolling dashes, redesigned blind spot, damped camera. Procedural ego car only (no vendored mesh). Slice defect fixed 2026-08-18; back in the build, **still awaiting on-device validation**. See symptom 14. |
+| ~~`0009`~~ | ~~Move `radard` and `plannerd` to CPU 6~~ | **Retired 2026-12-16:** upstream moved both to CPU 6 itself. `tests/test_planning_core_isolation.py` stays as the guard; see symptom 19. |
+| ~~`0010`~~ | Fix the mirrored 3D frame and developer UI crashes | Corrects Forward/Right/Down model coordinates, tolerates both cereal *service* names, and avoids redundant model-array conversions. Trimmed on 2026-08-16: the `liveValid` field fallback was removed once upstream fixed that read at the source (symptom 11). |
+| ~~`0011`~~ | Refine the 3D scene | Temporal smoothing, far-field dissolve, scrolling dashes, redesigned blind spot, damped camera. Procedural ego car only (no vendored mesh). Slice defect fixed 2026-08-18; back in the build, **still awaiting on-device validation**. See symptom 14. |
 
 The canonical patch files live in [`patches/`](../patches). The prebuilt compatibility patch lives
 under [`ports/`](../ports).
@@ -727,6 +727,47 @@ ECU fault lights, brake-light behaviour, the standstill hold, and pulling away.
 **Rollback:** turn the toggle off (takes effect on the next drive). For a full rollback, including the
 panda firmware, switch the branch to `custompilot-stable`; pandad reflashes the firmware that ships with
 whatever build is installed.
+
+### 19. Two weeks of red builds: upstream moved to AGNOS 20 and a software-rendered UI
+
+**What happened:** every scheduled build from 2026-11-29 failed in `apply_candidate.sh` on `0003`, and the
+car stayed on its last staging build (a red build is safe). Upstream staging (`ab4901c`, still labelled
+v2026.003.000) had jumped AGNOS 19.9 → `20.8-sunnypilot.1`, moved the device UI from `pyray` to
+`raylib_nb` (a software renderer: "raylib draws on the CPU, where shaders don't run"), refactored panda
+safety into redundant state copies, and rewritten `controlsd_ext.py`. Rebased 2026-12-16 by
+cherry-picking each patch, as one commit, from the last good base `1a9c1c4` onto `ab4901c`.
+
+**What changed in the stack:**
+
+- `0003`/`0010`/`0011`/`0015`/`0016` (3D scene) are **out of the build**. `raylib_nb` has no 3D camera,
+  models, meshes or depth buffer, so the scene needs a rewrite onto `rl.cpu.triangles`, not a rebase.
+  The `Scene3D` toggle disappears and the camera view returns. Their tests left with them.
+- `0009` **retired**: upstream now pins `radard` and `plannerd` to CPU 6 itself.
+- `0019` **retired**: AGNOS 20 removed every udev rule (99-gpio.rules included). Its `boot.sh`
+  `start_sound` sets `/dev/snd` to `audio` 660 once the ADSP is up, and `comma.service` is
+  `After=boot.service`. `TestAgnosOwnsSndPermissions` fails if a 19.x AGNOS is ever pinned again.
+- `0002` (map inset) and `0006` (reckless border) applied cleanly but still imported `pyray`, a separate
+  static raylib whose window is never opened: they would have drawn nothing, or crashed, on the device.
+  Ported to `raylib_nb` (`draw_spline_linear` takes each way's numpy slice directly;
+  `draw_triangle_fan` must be counter-clockwise on screen or it is culled). `tests/test_ui_raylib_binding.py`
+  now fails any UI file that imports `pyray`.
+- `0004`: `controlsd_ext` builds `CarControlSP` from dicts now; `vCruiseCluster` moved into the dict.
+- `0020`: upstream runs every safety hook twice, on `safety_a` and `safety_b`, and compares the copies
+  byte for byte. File-static state would be updated twice per message and escape the comparison, so the
+  camera history moved into `SafetyState` and the mode flag into `SafetySetup` (`declarations.h`, now in
+  `verify_candidate.py`'s allow-list). The SnG test sets `_safety_param_sp`, because
+  `_reset_safety_hooks()` now re-applies it.
+- `build_panda_firmware.sh`: upstream now builds panda from the repo root, so `__FILE__` strings in the
+  firmware read `panda/board/...`. The gate builds from a minimal root `SConstruct` to match; building
+  inside `panda/` gave `./board/...` and failed the byte-for-byte check.
+
+**Verified locally against `ab4901c`:** `apply_candidate.sh` + `validate_candidate.sh` exit 0; upstream
+firmware reproduced byte for byte; safety suite 11879 tests, 100% line coverage, MISRA clean; 143 custom
+tests. The map inset was rendered headlessly with `raylib_nb`: about 3.5 ms per frame on x86 at the
+1200-segment ceiling, so check the onroad frame rate with it on.
+
+**Before it reaches the car:** the first boot flashes AGNOS 20.8, so install while parked with time to
+spare. Then check the sound processes come up on the first drive after a boot (symptom 17's signature).
 
 ## The reboot/recovery lesson
 

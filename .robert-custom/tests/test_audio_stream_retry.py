@@ -6,16 +6,16 @@
 On the first drive after a boot both crashed with `get_stream failed after retry` (10 x 3s) and
 selfdrived blocked engagement for the whole drive. See runbook symptom 17. Each failed open also logs
 a snapshot of every audio layer (0018), because PortAudio's own error doesn't say which one refused.
-That showed /dev/snd stays root-only until udev gets past AGNOS's slow 99-gpio.rules (~40-50s), so
-launch_chffrplus.sh now sets the sound nodes' group itself, like it already does for the GPU (0019).
+That showed /dev/snd stays root-only until udev gets past AGNOS's slow 99-gpio.rules (~40-50s). On
+AGNOS 19.x launch_chffrplus.sh set the sound nodes' group itself (0019). AGNOS 20 dropped udev's rules:
+its boot.sh sets /dev/snd to audio 660 once the ADSP is up, and comma.service starts after boot.service,
+so 0019 was retired with the move to AGNOS 20. TestAgnosOwnsSndPermissions keeps that assumption honest.
 """
 import ast
 import importlib.util
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -180,43 +180,23 @@ class TestSounddUsesSharedWindow(unittest.TestCase):
     self.assertEqual({k.arg: ast.unparse(k.value) for k in diag.keywords}, {"capture": "False"})
 
 
-class TestLaunchFixesSndPermissions(unittest.TestCase):
-  """Runs the real agnos_init lines against a temp dir, with sudo and sleep stubbed."""
-  def setUp(self):
-    self.launch = (ROOT.parent / "launch_chffrplus.sh").read_text()
-    m = re.search(r"\n( *# Same for sound:.*?-exec chmod 660 \{\} \+)\n", self.launch, re.DOTALL)
-    self.assertIsNotNone(m, "sound permission block missing from launch_chffrplus.sh")
-    self.block = m.group(1)
+class TestAgnosOwnsSndPermissions(unittest.TestCase):
+  """0019 (launch_chffrplus.sh fixing /dev/snd's group) is only safe to leave out on AGNOS 20+.
 
-  def run_block(self, with_card):
-    with tempfile.TemporaryDirectory() as d:
-      snd = Path(d, "snd")
-      snd.mkdir()
-      if with_card:
-        (snd / "controlC0").touch()
-      log = Path(d, "log")
-      script = (f'sleep() {{ echo sleep >> "{log}"; }}\n'
-                f'sudo() {{ echo "sudo $*" >> "{log}"; }}\n' + self.block.replace("/dev/snd", str(snd)))
-      subprocess.run(["bash", "-c", script], check=True)
-      return [l.replace(str(snd), "/dev/snd") for l in log.read_text().splitlines()] if log.exists() else []
+  AGNOS 20's boot.sh (sunnypilot/agnos-builder, userspace/root/usr/comma/boot.sh, start_sound) runs
+  `find /dev/snd -maxdepth 1 -type c -exec chgrp audio {} + -exec chmod 660 {} +` once the ADSP is up,
+  and comma.service is After=boot.service. AGNOS 19.x left it to udev and the slow 99-gpio.rules.
+  If upstream ever pins a 19.x AGNOS again, this fails so 0019 comes back.
+  """
+  def test_candidate_pins_agnos_20_or_newer(self):
+    env = (ROOT.parent / "launch_env.sh").read_text()
+    m = re.search(r'AGNOS_VERSION="(\d+)\.', env)
+    self.assertIsNotNone(m, "AGNOS_VERSION missing from launch_env.sh")
+    self.assertGreaterEqual(int(m.group(1)), 20)
 
-  def test_inside_agnos_init_after_gpu_fix(self):
-    body = self.launch[self.launch.index("function agnos_init"):self.launch.index("# Check if AGNOS update is required")]
-    self.assertIn(self.block, body)
-    self.assertLess(body.index("chgrp gpu"), body.index("# Same for sound:"))
-
-  def test_sets_group_and_mode_on_char_nodes_only(self):
-    # by-path is a directory; 660 on it would make it untraversable.
-    self.assertEqual(self.run_block(with_card=True),
-                     ["sudo find /dev/snd -maxdepth 1 -type c -exec chgrp audio {} + -exec chmod 660 {} +"])
-
-  def test_waits_at_most_ten_seconds_for_the_card(self):
-    log = self.run_block(with_card=False)
-    self.assertEqual(log.count("sleep"), 100)
-    self.assertEqual(log[-1][:9], "sudo find")
-
-  def test_script_parses(self):
-    subprocess.run(["bash", "-n", str(ROOT.parent / "launch_chffrplus.sh")], check=True)
+  def test_launch_does_not_reintroduce_a_partial_fix(self):
+    # a half-applied 0019 would chgrp the nodes before the ADSP is up, which AGNOS 20 deliberately avoids
+    self.assertNotIn("/dev/snd", (ROOT.parent / "launch_chffrplus.sh").read_text())
 
 
 if __name__ == "__main__":
