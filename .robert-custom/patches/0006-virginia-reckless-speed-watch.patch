@@ -40,10 +40,10 @@ index 0c38c45..d453db8 100644
  }
  
 diff --git a/openpilot/common/params_keys.h b/openpilot/common/params_keys.h
-index 5b55773..2cd1be3 100644
+index 2f68659..4e8e8e3 100644
 --- a/openpilot/common/params_keys.h
 +++ b/openpilot/common/params_keys.h
-@@ -198,6 +198,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
+@@ -199,6 +199,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
      {"ShowAdvancedControls", {PERSISTENT | BACKUP, BOOL, "0"}},
      {"ShowTurnSignals", {PERSISTENT | BACKUP, BOOL, "0"}},
      {"MapPanel", {PERSISTENT | BACKUP, BOOL, "0"}},
@@ -53,7 +53,7 @@ index 5b55773..2cd1be3 100644
      {"StandstillTimer", {PERSISTENT | BACKUP, BOOL, "0"}},
      {"TrueVEgoUI", {PERSISTENT | BACKUP, BOOL, "0"}},
 diff --git a/openpilot/selfdrive/selfdrived/selfdrived.py b/openpilot/selfdrive/selfdrived/selfdrived.py
-index 48af846..cbe4656 100755
+index 48af846..4141920 100755
 --- a/openpilot/selfdrive/selfdrived/selfdrived.py
 +++ b/openpilot/selfdrive/selfdrived/selfdrived.py
 @@ -29,6 +29,7 @@ from openpilot.common.hardware import HARDWARE
@@ -85,7 +85,7 @@ index 48af846..cbe4656 100755
      # Decrement personality on distance button press
      if self.CP.openpilotLongitudinalControl:
        if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
-@@ -597,6 +605,33 @@ class SelfdriveD:
+@@ -597,6 +605,34 @@ class SelfdriveD:
      self.AM.add_many(self.sm.frame, alerts + alerts_sp)
      self.AM.process_alerts(self.sm.frame, clear_event_types)
  
@@ -108,7 +108,8 @@ index 48af846..cbe4656 100755
 +    speed_limit = self.sm['longitudinalPlanSP'].speedLimit.resolver.speedLimit
 +
 +    st = self.reckless_watch.update(gps.latitude, gps.longitude, gps.horizontalAccuracy,
-+                                    CS.vEgo, speed_limit)
++                                    CS.vEgo, speed_limit,
++                                    new_fix=self.sm.updated[self.gps_location_service] and gps.hasFix)
 +    self.reckless_state = st
 +
 +    if st.entered_virginia:
@@ -119,7 +120,7 @@ index 48af846..cbe4656 100755
    def publish_selfdriveState(self, CS):
      # selfdriveState
      ss_msg = messaging.new_message('selfdriveState')
-@@ -642,6 +677,13 @@ class SelfdriveD:
+@@ -642,6 +678,13 @@ class SelfdriveD:
      icbm.vTarget = self.icbm.v_target
      icbm.vCruiseCluster = self.icbm.v_cruise_cluster
  
@@ -727,10 +728,10 @@ index 0000000..4faa704
 +)
 diff --git a/openpilot/sunnypilot/selfdrive/reckless_watch/watcher.py b/openpilot/sunnypilot/selfdrive/reckless_watch/watcher.py
 new file mode 100644
-index 0000000..b0bc512
+index 0000000..16b9f0c
 --- /dev/null
 +++ b/openpilot/sunnypilot/selfdrive/reckless_watch/watcher.py
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,108 @@
 +"""
 +Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 +
@@ -758,11 +759,14 @@ index 0000000..b0bc512
 +# at the threshold retriggers constantly, which is exactly the nagging this feature must avoid.
 +REARM_MARGIN_MPH = 3.0
 +
++# The 20-over rule starts AT 20 over, so warn before it, with the same room as the default above.
++OVER_LIMIT_MARGIN_MPH = STATUTE_ABSOLUTE_MPH - DEFAULT_THRESHOLD_MPH
++
 +
 +class Reason(IntEnum):
 +  none = 0
 +  absolute = 1      # over the absolute threshold
-+  overLimit = 2     # 20+ over a known posted limit
++  overLimit = 2     # at or nearly 20 over a known posted limit
 +
 +
 +@dataclass
@@ -797,13 +801,15 @@ index 0000000..b0bc512
 +    out: list[tuple[float, Reason]] = [(self.threshold_mph, Reason.absolute)]
 +    if speed_limit_ms > 0:
 +      limit_mph = speed_limit_ms * MS_TO_MPH
-+      out.append((limit_mph + STATUTE_OVER_LIMIT_MPH, Reason.overLimit))
++      out.append((limit_mph + STATUTE_OVER_LIMIT_MPH - OVER_LIMIT_MARGIN_MPH, Reason.overLimit))
 +    out.sort()
 +    return out
 +
 +  def update(self, lat: float, lon: float, horizontal_accuracy: float,
-+             v_ego_ms: float, speed_limit_ms: float = 0.0) -> WatchState:
-+    entered = self.state_tracker.update(lat, lon, horizontal_accuracy)
++             v_ego_ms: float, speed_limit_ms: float = 0.0, new_fix: bool = True) -> WatchState:
++    """Call every control frame. new_fix says whether the position is a fix not seen before: speed is
++    checked every call, but the crossing debounce has to count fixes, not calls."""
++    entered = new_fix and self.state_tracker.update(lat, lon, horizontal_accuracy)
 +    inside = bool(self.state_tracker.inside)
 +
 +    st = WatchState(in_virginia=inside, entered_virginia=entered)
@@ -815,7 +821,7 @@ index 0000000..b0bc512
 +      return st
 +
 +    speed_mph = v_ego_ms * MS_TO_MPH
-+    breached = [(t, r) for t, r in self._limits(speed_limit_ms) if speed_mph > t]
++    breached = [(t, r) for t, r in self._limits(speed_limit_ms) if speed_mph >= t]
 +
 +    if breached:
 +      threshold, reason = breached[0]

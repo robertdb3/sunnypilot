@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "sunnypilot"))
 from openpilot.sunnypilot.selfdrive.reckless_watch import geofence  # noqa: E402
 from openpilot.sunnypilot.selfdrive.reckless_watch.watcher import (  # noqa: E402
   RecklessWatch, Reason, STATUTE_ABSOLUTE_MPH, STATUTE_OVER_LIMIT_MPH, DEFAULT_THRESHOLD_MPH,
-  REARM_MARGIN_MPH, MS_TO_MPH,
+  OVER_LIMIT_MARGIN_MPH, REARM_MARGIN_MPH, MS_TO_MPH,
 )
 
 MPH = 1.0 / MS_TO_MPH
@@ -122,6 +122,39 @@ class TestStateTracker(unittest.TestCase):
     self.assertTrue(t.inside, "a bad fix must not move us out of the state")
 
 
+class TestRepeatedFixes(unittest.TestCase):
+  """selfdrived calls update at 100 Hz, and a fix lasts 0.1 to 1 s of that."""
+  DC = (38.9072, -77.0369)
+
+  def _hold_fix(self, w, pos, calls=100, speed=0.0):
+    return [w.update(*pos, GOOD_FIX, speed, new_fix=(i == 0)) for i in range(calls)]
+
+  def test_one_fix_held_for_a_second_is_not_a_crossing(self):
+    w = RecklessWatch()
+    for _ in range(10):
+      self._hold_fix(w, self.DC)
+    states = self._hold_fix(w, RICHMOND)
+    self.assertFalse(any(s.entered_virginia or s.in_virginia for s in states))
+
+  def test_five_separate_fixes_are_a_crossing(self):
+    w = RecklessWatch()
+    for _ in range(10):
+      self._hold_fix(w, self.DC)
+    states = [s for _ in range(8) for s in self._hold_fix(w, RICHMOND)]
+    self.assertEqual(sum(s.entered_virginia for s in states), 1)
+    self.assertTrue(states[-1].in_virginia)
+
+  def test_speed_is_still_checked_between_fixes(self):
+    w = RecklessWatch()
+    _settle(w, *RICHMOND)
+    self.assertTrue(w.update(*RICHMOND, GOOD_FIX, 90 * MPH, new_fix=False).started_speeding)
+
+  def test_selfdrived_only_counts_new_valid_fixes(self):
+    path = os.path.join(os.path.dirname(__file__), "..", "sunnypilot", "openpilot", "selfdrive", "selfdrived", "selfdrived.py")
+    with open(path) as f:
+      self.assertIn("new_fix=self.sm.updated[self.gps_location_service] and gps.hasFix", f.read())
+
+
 class TestAntiNag(unittest.TestCase):
   """'does not keep annoying me audibly' -- the requirement most likely to be got wrong."""
 
@@ -197,6 +230,16 @@ class TestThresholds(unittest.TestCase):
     self.assertTrue(st.over)
     self.assertEqual(st.reason, Reason.overLimit)
 
+  def test_twenty_over_warns_before_the_statute(self):
+    """The statute is 20 mph OR MORE over, so the warning has to come first."""
+    limit = 55
+    warn = limit + STATUTE_OVER_LIMIT_MPH - OVER_LIMIT_MARGIN_MPH
+    self.assertLess(warn, limit + STATUTE_OVER_LIMIT_MPH)
+    for mph, over in ((warn - 0.5, False), (warn + 0.01, True), (limit + STATUTE_OVER_LIMIT_MPH, True)):
+      w = RecklessWatch()
+      _settle(w, *RICHMOND)
+      self.assertEqual(w.update(*RICHMOND, GOOD_FIX, mph * MPH, speed_limit_ms=limit * MPH).over, over, mph)
+
   def test_twenty_over_silent_when_the_limit_is_unknown(self):
     """OSM coverage is patchy; guessing a limit would produce false alarms."""
     w = RecklessWatch()
@@ -212,12 +255,12 @@ class TestThresholds(unittest.TestCase):
     self.assertEqual(st.reason, Reason.absolute)
 
   def test_reports_the_lower_threshold_when_both_are_breached(self):
-    """On a 45 limit, 20-over (65) bites before the absolute 82."""
+    """On a 45 limit, the 20-over warning (62) bites before the absolute 82."""
     w = RecklessWatch()
     _settle(w, *RICHMOND)
     st = w.update(*RICHMOND, GOOD_FIX, 95 * MPH, speed_limit_ms=45 * MPH)
     self.assertEqual(st.reason, Reason.overLimit)
-    self.assertAlmostEqual(st.threshold_mph, 65.0, places=0)
+    self.assertAlmostEqual(st.threshold_mph, 62.0, places=0)
 
   def test_threshold_is_configurable(self):
     w = RecklessWatch(threshold_mph=75)

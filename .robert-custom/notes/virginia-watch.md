@@ -42,7 +42,8 @@ react, and absorbs any residual speedometer error.
 
 ## The 20-over rule and its limits
 
-Fires at posted limit + 20, using the resolved speed limit from your offline OSM data. **When no
+The statute starts *at* 20 over, so this warns at posted limit + 17 (72 in a 55), the same 3 mph of
+room the default absolute threshold has, using the resolved speed limit from your offline OSM data. **When no
 speed limit is known for the road, this check stays silent** rather than guessing — OSM coverage is
 patchy and a wrong limit would produce false alarms. The absolute threshold still applies
 everywhere regardless.
@@ -60,7 +61,8 @@ a border you are on *is* the feature. The vendored one was validated against the
 line, where State Street literally is the border — it transitions to Virginia at lat 36.596, which
 is State Street.
 
-Crossings need 5 consecutive GPS fixes on the new side before they count, so driving along a border
+Crossings need 5 consecutive new GPS fixes on the new side before they count (each fix counts once,
+however many control frames it lasts), so driving along a border
 road doesn't chatter. Fixes with horizontal accuracy worse than 50 m are ignored rather than
 believed, so a tunnel doesn't read as leaving the state. Starting a drive already inside Virginia
 is not announced as a crossing.
