@@ -788,6 +788,42 @@ drive after a boot (symptom 17's signature).
 this install. It was pinned as its own branch because the workflow force-pushes `custompilot-staging`.
 Do not use `custompilot-stable` for this: it is the older 2026-10-21 promotion on AGNOS 19.7.
 
+### 20. Speed-limit arrow pointed the wrong way (`0021`)
+
+**Symptom:** while ICBM raised the set speed, the arrow beside the speed limit sign pointed down (and
+sometimes the reverse), and the MAX box showed "–" with the real set speed in small digits above it.
+
+**Cause:** upstream draws both from `carState.vCruiseCluster`, openpilot's own copy of the set speed. With
+ICBM on (`pcmCruiseSpeed` false) that copy only follows cruise `buttonEvents`, and preglobal Subaru
+publishes none. It freezes at engagement: at 255 ("unset", about 158 mph) the first time, or at the previous
+set speed. Route `0000015e`: the car went 48 → 65 for a 63 target while the copy stayed at 255, so the arrow
+said down for the whole 5 s. The first case is measured; a frozen older value is read from the code.
+
+The arrow also never meant "ICBM is going this way". Upstream shows it for 5 s after a limit change
+(`preActive`) to ask for a +/− press that confirms the new limit, and openpilot can't see that press here.
+
+**Fix:** on a Subaru with ICBM, the MAX box shows the dash's set speed (`cruiseState.speedCluster`). The
+arrow shows which way ICBM is moving it, only while it moves and 1.5 s after. It follows the set speed, not
+`sendButton`, which stays on "decrease" at 65 for a 63 target because 5 mph steps can't land there. Display
+only: `card`, the planner and ICBM still see the values they saw before.
+
+### 21. Onroad display refresh (`0022`)
+
+Cosmetic, and the last patch, so dropping it from `apply_candidate.sh` is safe if upstream drift breaks it.
+
+- Turn signals and blind spots moved from beside the speed to the screen edge they are about
+  (`edge_signals.py`): green chevrons for a signal, an orange glow for a car in the blind spot, and red with
+  white chevrons for both. Same toggles as before.
+- The path has the border's color: green with cruise and steering, teal with steering only, grey otherwise.
+- "up to N" under the sign (limit plus offset, what ICBM aims for) replaces the offset badge.
+- The MAX box is hidden until a set speed exists, and the sign takes its place.
+- Road name in a pill at the bottom, hidden during alerts. Larger speed, smaller unit.
+- Brighter lines for your own lane, fainter neighbouring lines and road edges.
+
+**Drawing cost** on x86, same frame before and after: 11.8 → 11.1 ms normally, and 11.9 → 13.2 ms at worst
+(signalling toward a car in the blind spot). Not yet measured on the device with the software renderer. After
+the first drive compare `uiDebug.frameTimeMillis` (should stay at 50) and `cpuTimeMillis`.
+
 ## The reboot/recovery lesson
 
 During the final recovery, the UI process had crashed and the installed manager did not
@@ -858,6 +894,7 @@ invalidate the learned cache and restart accumulation. Use `tools/torque_status.
 
 - Map Panel requires downloaded offline OSM data.
 - Scene 3D uses model geometry, not the camera feed.
+- The Developer UI's bottom bar is only needed while tuning; the road name moves up when it is on.
 - Virginia watch is a reminder, not legal advice or a substitute for attention.
 
 ## Safe change procedure
