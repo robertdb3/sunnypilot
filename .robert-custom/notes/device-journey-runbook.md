@@ -766,8 +766,21 @@ firmware reproduced byte for byte; safety suite 11879 tests, 100% line coverage,
 tests. The map inset was rendered headlessly with `raylib_nb`: about 3.5 ms per frame on x86 at the
 1200-segment ceiling, so check the onroad frame rate with it on.
 
+**Re-verified 2026-12-28 against `dcf6eb5`:** upstream staging moved again on 2026-12-27 (same version
+label). Its changes don't touch Subaru, panda safety, card, controlsd, or selfdrived. They do touch the
+`modeld_v2` runner, onboarding, and Hyundai/VW fingerprints. The stack applied cleanly, the firmware
+reproduced, and the same suites passed. The car's own drives were also replayed through the rebased
+stack (see `notes/torque-tuning.md` and the replay tools in the README).
+
 **Before it reaches the car:** the first boot flashes AGNOS 20.8, so install while parked with time to
-spare. Then check the sound processes come up on the first drive after a boot (symptom 17's signature).
+spare. `dcf6eb5` also adds a sunnypilot training guide that gates onroad (`hardwared` startup condition
+`completed_training_sp`, param `CompletedTrainingVersionSP` = `1.0`). The UI opens it on boot, so click
+through it before driving or the car stays offroad. Then check the sound processes come up on the first
+drive after a boot (symptom 17's signature).
+
+**Rollback:** select `custompilot-agnos19` (`23880d3`, AGNOS 19.9), the exact build the car ran before
+this install. It was pinned as its own branch because the workflow force-pushes `custompilot-staging`.
+Do not use `custompilot-stable` for this: it is the older 2026-10-21 promotion on AGNOS 19.7.
 
 ## The reboot/recovery lesson
 
