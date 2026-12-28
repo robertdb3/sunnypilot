@@ -211,6 +211,104 @@ class TestGuards(unittest.TestCase):
                      icbm.BUTTON_SET_COARSE)
 
 
+class _Car:
+  """Closed loop at the real 20 Hz: taps move the set speed after a delay, as logged on the car."""
+  LAND_FRAMES = 15
+
+  def __init__(self, cluster, target, engaged=True):
+    self.i, self.cluster, self.target, self.engaged = _iface(), cluster, target, engaged
+    self.frame, self.landing, self.icbm_presses = 5_000, [], 0
+
+  def _tap(self, button):
+    self.landing.append((self.frame + self.LAND_FRAMES, button))
+
+  def run(self, seconds, driver=0):
+    if driver:
+      self._tap(driver)
+    for _ in range(int(seconds * 20)):
+      for due, button in [x for x in self.landing if x[0] <= self.frame]:
+        self.landing.remove((due, button))
+        self.cluster = icbm.coarse_down(self.cluster) if button == 2 else icbm.coarse_up(self.cluster)
+      send = (_SendButtonState.none if not self.engaged or not self.target or self.target == self.cluster
+              else _SendButtonState.increase if self.target > self.cluster else _SendButtonState.decrease)
+      out = self.i.button_for(_CCSP(send, self.target, self.cluster), _CS(self.cluster, self.engaged, driver), self.frame)
+      if out != icbm.BUTTON_NONE:
+        self.icbm_presses += 1
+        self._tap(out)
+      self.frame += 5
+
+  def driver_tap(self, button):
+    self.run(0.15, driver=button)
+    self.run(0.35)
+
+
+class TestDriverHold(unittest.TestCase):
+  """Slowing below the limit used to last about a second before ICBM pressed it back up."""
+
+  def _slowed(self):
+    car = _Car(cluster=75, target=74)
+    car.run(2)
+    for _ in range(3):
+      car.driver_tap(icbm.BUTTON_SET_COARSE)
+    self.assertEqual(car.cluster, 60)
+    return car
+
+  def test_a_lower_speed_the_driver_chose_sticks(self):
+    car = self._slowed()
+    car.run(60)
+    self.assertEqual((car.cluster, car.icbm_presses), (60, 0))
+
+  def test_a_higher_speed_the_driver_chose_sticks(self):
+    car = _Car(cluster=65, target=65)
+    car.driver_tap(icbm.BUTTON_RES_COARSE)
+    car.run(60)
+    self.assertEqual((car.cluster, car.icbm_presses), (70, 0))
+
+  def test_a_new_limit_ends_the_hold(self):
+    car = self._slowed()
+    car.target = 51
+    car.run(10)
+    self.assertEqual(car.cluster, 50)
+
+  def test_a_gap_in_the_limit_does_not_end_the_hold(self):
+    car = self._slowed()
+    car.target = 0
+    car.run(5)
+    car.target = 74
+    car.run(30)
+    self.assertEqual((car.cluster, car.icbm_presses), (60, 0))
+
+  def test_the_hold_survives_braking_and_resuming(self):
+    car = self._slowed()
+    car.engaged = False
+    car.run(5)
+    car.run(0.1, driver=icbm.BUTTON_RES_COARSE)
+    car.landing, car.cluster, car.engaged = [], 60, True
+    car.run(30)
+    self.assertEqual((car.cluster, car.icbm_presses), (60, 0))
+
+  def test_engaging_is_not_an_override(self):
+    """As logged on route 15e: the press starts disengaged, cruise engages mid-press, and the set
+    speed appears about 0.2 s after that."""
+    car = _Car(cluster=0, target=63, engaged=False)
+    car.i.button_for(_CCSP(_SendButtonState.none, 63, 0), _CS(0, False, 4), car.frame - 5)
+    car.engaged = True
+    car.i.button_for(_CCSP(_SendButtonState.none, 63, 0), _CS(0, True, 4), car.frame)
+    car.frame += 20
+    car.cluster = 48
+    car.run(10)
+    self.assertEqual(car.cluster, 65)
+
+  def test_a_press_that_changes_nothing_is_not_an_override(self):
+    """RES also pulls away from a stop, leaving the set speed alone."""
+    car = _Car(cluster=45, target=55)
+    for _ in range(3):
+      car.i.button_for(_CCSP(_SendButtonState.increase, 55, 45), _CS(45, True, 4), car.frame)
+      car.frame += 5
+    car.run(10)
+    self.assertEqual(car.cluster, 55)
+
+
 class TestFineStep(unittest.TestCase):
   def test_disabled_by_default(self):
     """Coarse-only until the probe confirms a single frame of code 3/5 does the 1 mph action."""

@@ -259,6 +259,12 @@ falls back to the cruise ceiling when no valid speed limit is available.
 
 If any prerequisite is missing, it sends no buttons. Fail closed.
 
+**Follow-up (2026-12-28):** reading the resolver directly also skipped Speed Limit Assist's memory of
+a driver change, so a set speed the driver lowered for rain or traffic was pressed back up about a
+second after the last tap. `icbm.py` now leaves a set speed the driver changed alone until the target
+changes. A gap in the limit data, or braking and resuming, does not end that hold. The press that
+engages cruise does not start it. Found by review and reproduced offline, not reported from a drive.
+
 ### 5. The lateral toggle disappeared again after ICBM hardening
 
 **Observed:** cruise operation returned, but physical main no longer reliably latched steering off.
@@ -828,7 +834,8 @@ again. ACC availability follows the same factory main state.
 - A valid OSM/resolver speed limit source available.
 
 Expected behavior: it changes the stock set speed only while the system is enabled and ready. It
-does nothing on an invalid/missing limit or during driver button input. SCC-V/SCC-M tags do not
+does nothing on an invalid/missing limit or during driver button input. After you change the set
+speed yourself, it waits for the next speed-limit change before touching it again. SCC-V/SCC-M tags do not
 become stock button targets.
 
 Current behavior uses the stock short/coarse 5 mph action. There is no working fine-step toggle in
