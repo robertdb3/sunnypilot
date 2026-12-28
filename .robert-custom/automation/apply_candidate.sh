@@ -27,7 +27,7 @@ apply_one() {
   git -C "$CANDIDATE" apply --whitespace=error-all "$patch"
 }
 
-for number in 0001 0002 0003 0004 0005 0006; do
+for number in 0001 0002 0004 0005 0006; do
   patch=$(find "$ASSETS/patches" -maxdepth 1 -type f -name "$number-*.patch" -print)
   if [ "$(printf '%s\n' "$patch" | grep -c .)" -ne 1 ]; then
     echo "error: expected exactly one $number patch" >&2
@@ -38,10 +38,10 @@ done
 
 # The comma 3X staging branch is prebuilt: params_keys.h is source documentation, while the
 # shipped libparams_c remains native code from the upstream build. This narrow compatibility
-# layer supplies metadata only for our five keys and preserves strict rejection of all others.
+# layer supplies metadata only for our four keys and preserves strict rejection of all others.
 apply_one "$ASSETS/ports/staging-30a9cdc/0001-prebuilt-custom-params-compat.patch"
 
-for number in 0008 0009 0010 0011 0015 0016 0017 0018 0019 0020; do
+for number in 0008 0017 0018 0020; do
   patch=$(find "$ASSETS/patches" -maxdepth 1 -type f -name "$number-*.patch" -print)
   if [ "$(printf '%s\n' "$patch" | grep -c .)" -ne 1 ]; then
     echo "error: expected exactly one $number patch" >&2

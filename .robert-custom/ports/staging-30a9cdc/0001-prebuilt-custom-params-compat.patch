@@ -1,8 +1,8 @@
 diff --git a/openpilot/common/params.py b/openpilot/common/params.py
-index e149372..96e745e 100644
+index 7eb180b..5c4be49 100644
 --- a/openpilot/common/params.py
 +++ b/openpilot/common/params.py
-@@ -99,6 +99,18 @@ CPP_2_PYTHON = {
+@@ -99,6 +99,17 @@ CPP_2_PYTHON = {
    ParamKeyType.BYTES: lambda v: v,
  }
  
@@ -12,7 +12,6 @@ index e149372..96e745e 100644
 +# Keep this list narrow so misspelled parameter names still fail loudly.
 +CUSTOM_PARAM_SPECS = {
 +  b"MapPanel": (ParamKeyType.BOOL, b"0", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
-+  b"Scene3D": (ParamKeyType.BOOL, b"0", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
 +  b"RecklessWatch": (ParamKeyType.BOOL, b"0", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
 +  b"RecklessWatchThresholdMph": (ParamKeyType.INT, b"82", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
 +  b"MapPanelZoom": (ParamKeyType.INT, b"1", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
@@ -21,9 +20,10 @@ index e149372..96e745e 100644
  
  def ensure_bytes(v):
    return v.encode() if isinstance(v, str) else v
-@@ -128,8 +140,18 @@ class Params:
+@@ -126,11 +137,21 @@ class Params:
+     return (type(self), (self.d,))
+ 
    def clear_all(self, tx_flag=ParamKeyFlag.ALL):
--    params_clear_all(self.p, int(tx_flag))
 +    # Prebuilt native libraries remove keys they do not know during filtered clears.
 +    # Preserve custom values unless their declared flags explicitly request clearing.
 +    preserved = {}
@@ -32,18 +32,18 @@ index e149372..96e745e 100644
 +        value = _copy_string(params_get(self.p, key, False))
 +        if value not in (None, b""):
 +          preserved[key] = value
-+    params_clear_all(self.p, int(tx_flag))
+     params_clear_all(self.p, int(tx_flag))
 +    for key, value in preserved.items():
 +      params_put(self.p, key, value, len(value), True)
--
-+
+ 
    def check_key(self, key):
      key = ensure_bytes(key)
 -    if b"\0" in key or not params_check_key(self.p, key):
 +    if b"\0" in key or (not params_check_key(self.p, key) and key not in CUSTOM_PARAM_SPECS):
        raise UnknownKeyName(key)
      return key
-@@ -150,6 +172,8 @@ class Params:
+ 
+@@ -150,6 +171,8 @@ class Params:
        return self._cpp2python(t, default, None, key)
  
    def _default(self, key):
@@ -52,7 +52,7 @@ index e149372..96e745e 100644
      return _copy_string(params_get_default(self.p, key))
  
    def get(self, key, block=False, return_default=False):
-@@ -186,18 +210,24 @@ class Params:
+@@ -186,20 +209,26 @@ class Params:
      return _copy_string(params_get_path(self.p, key, len(key))).decode()
  
    def get_type(self, key):
@@ -69,7 +69,9 @@ index e149372..96e745e 100644
          keys.append(_copy_string(params_key_at(self.p, i)))
 +      keys.extend(k for k in CUSTOM_PARAM_SPECS if k not in keys)
        return keys
-     max_keys = 1024
+     max_keys = params_keys_size(self.p)
+     if max_keys == 0:
+       return []
      buf = (ParamsBuffer * max_keys)()
      count = params_keys_by_flag(self.p, int(flag), buf, max_keys)
 -    return [_copy_string(buf[i]) for i in range(min(count, max_keys))]

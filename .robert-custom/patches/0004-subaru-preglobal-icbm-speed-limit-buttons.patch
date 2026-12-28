@@ -1,5 +1,5 @@
 diff --git a/opendbc_repo/opendbc/car/structs.py b/opendbc_repo/opendbc/car/structs.py
-index 6165704..2909670 100644
+index 9ab4b69..f9b607e 100644
 --- a/opendbc_repo/opendbc/car/structs.py
 +++ b/opendbc_repo/opendbc/car/structs.py
 @@ -102,6 +102,7 @@ class IntelligentCruiseButtonManagement:
@@ -60,10 +60,10 @@ index 812d816..40da9c6 100644
            cruise_button = CS.cruise_button
  
 diff --git a/opendbc_repo/opendbc/car/subaru/interface.py b/opendbc_repo/opendbc/car/subaru/interface.py
-index 9d9b018..a9f1f26 100644
+index ecf0459..df69299 100644
 --- a/opendbc_repo/opendbc/car/subaru/interface.py
 +++ b/opendbc_repo/opendbc/car/subaru/interface.py
-@@ -107,6 +107,14 @@ class CarInterface(CarInterfaceBase):
+@@ -110,6 +110,14 @@ class CarInterface(CarInterfaceBase):
      if not stock_cp.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID):
        stock_cp.autoResumeSng = True
  
@@ -222,7 +222,7 @@ index 0000000..3b31737
 +    # because we simply do not act on it.
 +    return BUTTON_NONE
 diff --git a/openpilot/cereal/custom.capnp b/openpilot/cereal/custom.capnp
-index c20bf92..a10db6f 100644
+index 93c0f62..0c38c45 100644
 --- a/openpilot/cereal/custom.capnp
 +++ b/openpilot/cereal/custom.capnp
 @@ -29,6 +29,10 @@ struct IntelligentCruiseButtonManagement {
@@ -237,10 +237,10 @@ index c20bf92..a10db6f 100644
    enum IntelligentCruiseButtonManagementState {
      inactive @0;      # No button press or default state
 diff --git a/openpilot/selfdrive/selfdrived/selfdrived.py b/openpilot/selfdrive/selfdrived/selfdrived.py
-index 672fee9..ae6929b 100755
+index 1d5d283..48af846 100755
 --- a/openpilot/selfdrive/selfdrived/selfdrived.py
 +++ b/openpilot/selfdrive/selfdrived/selfdrived.py
-@@ -629,6 +629,7 @@ class SelfdriveD(CruiseHelper):
+@@ -640,6 +640,7 @@ class SelfdriveD:
      icbm.state = self.icbm.state
      icbm.sendButton = self.icbm.cruise_button
      icbm.vTarget = self.icbm.v_target
@@ -249,14 +249,14 @@ index 672fee9..ae6929b 100755
      self.button_state_tracker.publish(ss_sp)
  
 diff --git a/openpilot/sunnypilot/selfdrive/controls/controlsd_ext.py b/openpilot/sunnypilot/selfdrive/controls/controlsd_ext.py
-index 344ae52..8903507 100644
+index d60766a..65b1d48 100644
 --- a/openpilot/sunnypilot/selfdrive/controls/controlsd_ext.py
 +++ b/openpilot/sunnypilot/selfdrive/controls/controlsd_ext.py
-@@ -103,6 +103,7 @@ class ControlsExt(ModelStateBase):
-     CC_SP.intelligentCruiseButtonManagement.state = icbm_src.state
-     CC_SP.intelligentCruiseButtonManagement.sendButton = icbm_src.sendButton
-     CC_SP.intelligentCruiseButtonManagement.vTarget = icbm_src.vTarget
-+    CC_SP.intelligentCruiseButtonManagement.vCruiseCluster = icbm_src.vCruiseCluster
+@@ -106,6 +106,7 @@ class ControlsExt(ModelStateBase):
+       'state': icbm_src.state,
+       'sendButton': icbm_src.sendButton,
+       'vTarget': icbm_src.vTarget,
++      'vCruiseCluster': icbm_src.vCruiseCluster,
+     }
  
-     return CC_SP
- 
+     return custom.CarControlSP.new_message(leadOne=self._leads[0], leadTwo=self._leads[1], mads=mads,
