@@ -12,6 +12,7 @@ from opendbc.car.structs import car
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
+from openpilot.selfdrive.ui.sunnypilot.quiet_alerts import is_quiet
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_source
 from openpilot.sunnypilot.sunnylink.sunnylink_state import SunnylinkState
 from openpilot.system.ui.lib.application import gui_app
@@ -89,6 +90,9 @@ class UIStateSP:
       return
 
     has_alert = _ui_state.started and self.onroad_brightness != OnroadBrightness.AUTO and alert is not None
+    # with the screen off, a quiet message still has to turn it on to be seen
+    if has_alert and self.onroad_brightness != OnroadBrightness.SCREEN_OFF and is_quiet(alert.alert_type):
+      has_alert = False
 
     self.update_onroad_brightness(has_alert)
     if has_alert:
@@ -299,7 +303,9 @@ class DeviceSP:
     if not awake or not _ui_state.started:
       return cur_brightness
 
-    if _ui_state.sm['selfdriveState'].alertSize != log.SelfdriveState.AlertSize.none:
+    ss = _ui_state.sm['selfdriveState']
+    quiet = _ui_state.onroad_brightness != OnroadBrightness.SCREEN_OFF and is_quiet(ss.alertType)
+    if ss.alertSize != log.SelfdriveState.AlertSize.none and not quiet:
       return max(auto_floor, cur_brightness)
 
     if _ui_state.onroad_brightness_timer != 0:
