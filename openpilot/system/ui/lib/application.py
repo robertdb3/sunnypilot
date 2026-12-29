@@ -80,17 +80,17 @@ NOTO_FONTS = {
 
 
 class FontWeight(StrEnum):
-  NORMAL = "Inter-Regular.ttf" if BIG_UI else "Inter-Medium.ttf"
-  MEDIUM = "Inter-Medium.ttf"
-  BOLD = "Inter-Bold.ttf"
-  SEMI_BOLD = "Inter-SemiBold.ttf"
+  NORMAL = "Text-Regular.ttf" if BIG_UI else "Text-Medium.ttf"
+  MEDIUM = "Text-Medium.ttf"
+  BOLD = "Signs-Bold.ttf"
+  SEMI_BOLD = "Signs-SemiBold.ttf"
   UNIFONT = "unifont.otf"
   AUDIOWIDE = "Audiowide-Regular.ttf"
 
   # Small UI fonts
-  DISPLAY_REGULAR = "Inter-Regular.ttf"
-  ROMAN = "Inter-Regular.ttf"
-  DISPLAY = "Inter-Bold.ttf"
+  DISPLAY_REGULAR = "Text-Regular.ttf"
+  ROMAN = "Text-Regular.ttf"
+  DISPLAY = "Signs-Bold.ttf"
 
 
 class TextAlignment(IntEnum):
