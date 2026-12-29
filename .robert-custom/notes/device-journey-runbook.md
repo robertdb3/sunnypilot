@@ -707,7 +707,7 @@ diagnostics stay as a safety net.
 
 **What it is:** with Developer → *sunnypilot Longitudinal Control (Alpha)* on, openpilot drives the gas and brake
 itself, and EyeSight keeps AEB. Design, evidence and risks: [`preglobal-longitudinal.md`](preglobal-longitudinal.md)
-§10. `master` still has blended longitudinal, which made EyeSight fault in the car. Leave it off there.
+§10. `master` has no openpilot longitudinal at all: its toggle is unavailable there, so switching back is safe.
 
 **It changes panda safety code, deliberately.** The pipeline rebuilds the panda firmware only after reproducing
 upstream's shipped firmware byte for byte, and the candidate must pass opendbc's full safety suite, 100% line

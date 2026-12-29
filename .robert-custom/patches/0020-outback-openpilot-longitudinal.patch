@@ -1,6 +1,6 @@
 Outback openpilot longitudinal: gas and brake from openpilot, with the camera's AEB kept
 
-TEST BRANCH ONLY. Replaces blended longitudinal, which could only add braking and made EyeSight fault.
+TEST BRANCH ONLY. master has no 0020: blended longitudinal, which made EyeSight fault, was removed there.
 
 This is sunnypilot/opendbc PR #624 at b4c734d6 by jubilant-slips (which includes #623), fitted around
 patches 0001, 0004 and 0008. Added here:
