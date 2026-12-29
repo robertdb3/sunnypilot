@@ -15,6 +15,7 @@ from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarController
 # involves the total steering angle change rather than rate, but these limits work well for now
 MAX_STEER_RATE = 25  # deg/s
 MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
+LONG_PRESS_MIN_SPEED = 4.5  # m/s, 10 mph
 
 
 class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButtonManagementInterface):
@@ -138,8 +139,10 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
           cruise_button = 1
           mocked_main_press = True
         # match the stock ACC set speed to the speed limit by tapping SET / RES.
-        # Never with openpilot longitudinal, which follows the limit itself
-        elif self.long is None and (icbm_button := IntelligentCruiseButtonManagementInterface.button_for(self, CC_SP, CS, self.frame)):
+        # openpilot longitudinal uses that set speed as its maximum. There, not while stopping or pulling away:
+        # RES also tells EyeSight to leave a stop
+        elif (icbm_button := IntelligentCruiseButtonManagementInterface.button_for(
+            self, CC_SP, CS, self.frame, allowed=self.long is None or CS.out.vEgo > LONG_PRESS_MIN_SPEED)):
           cruise_button = icbm_button
         else:
           cruise_button = CS.cruise_button

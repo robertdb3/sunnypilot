@@ -14,6 +14,7 @@ from openpilot.cereal import custom
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.onroad.hud_renderer import UI_CONFIG
 from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import SetSpeedMotion, car_owns_set_speed, set_speed_kph
+from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import presses_with_openpilot_long
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 from openpilot.common.hardware import HARDWARE
@@ -173,7 +174,8 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
     self.set_speed = (
       controls_state.deprecated.vCruise if v_cruise_cluster == 0.0 else v_cruise_cluster
     )
-    self.car_owns_set_speed = car_owns_set_speed(ui_state.CP, ui_state.CP_SP)
+    self.car_owns_set_speed = car_owns_set_speed(ui_state.CP, ui_state.CP_SP) or \
+                              (ui_state.CP is not None and presses_with_openpilot_long(ui_state.CP))
     if self.car_owns_set_speed:
       self.set_speed = set_speed_kph(car_state, ui_state.CP, ui_state.CP_SP)
       send_button = str(sm["selfdriveStateSP"].intelligentCruiseButtonManagement.sendButton)

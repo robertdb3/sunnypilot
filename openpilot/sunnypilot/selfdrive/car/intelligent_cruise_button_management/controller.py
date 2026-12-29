@@ -10,10 +10,12 @@ from openpilot.cereal import custom
 from opendbc.car.structs import car
 from opendbc.car import structs, apply_hysteresis
 from openpilot.common.constants import CV
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_CTRL
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.curve_slowdown import CURVE_MARK, CurveSlowdown
-from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import get_minimum_set_speed
+from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import get_minimum_set_speed, presses_with_openpilot_long
 from openpilot.sunnypilot.selfdrive.car.cruise_ext import CRUISE_BUTTON_TIMER, update_manual_button_timers
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
@@ -23,6 +25,7 @@ SendButtonState = custom.IntelligentCruiseButtonManagement.SendButtonState
 ALLOWED_SPEED_THRESHOLD = 1.8  # m/s, ~4 MPH
 HYST_GAP = 0.0  # currently disabled; TODO-SP: might need to be brand-specific
 INACTIVE_TIMER = 0.4
+MODE_UPDATE_FRAMES = 300  # 3 s
 
 
 SEND_BUTTONS = {
@@ -53,7 +56,12 @@ class IntelligentCruiseButtonManagement:
     self.cruise_button_timers = CRUISE_BUTTON_TIMER
 
     # only the preglobal Subaru port knows CURVE_MARK, and the speeds in there were measured on that car
-    self.curve_slowdown = CurveSlowdown(DT_CTRL) if CP.brand == "subaru" else None
+    # with openpilot longitudinal the planner slows for curves itself
+    self.with_long = presses_with_openpilot_long(CP)
+    self.curve_slowdown = CurveSlowdown(DT_CTRL) if CP.brand == "subaru" and not self.with_long else None
+    self.params = Params()
+    self.frame = 0
+    self.follow_limit = False
 
   @property
   def v_cruise_equal(self) -> bool:
@@ -139,10 +147,15 @@ class IntelligentCruiseButtonManagement:
     ready = CC.enabled and not CC.cruiseControl.override and not CC.cruiseControl.cancel and not CC.cruiseControl.resume
     button_pressed = any(self.cruise_button_timers[k] > 0 for k in self.cruise_button_timers)
 
-    self.is_ready = ready and self.target_valid and not button_pressed
+    self.is_ready = ready and self.target_valid and not button_pressed and (self.follow_limit or not self.with_long)
 
   def run(self, CS: car.CarState, CC: car.CarControl, LP_SP: custom.LongitudinalPlanSP, is_metric: bool) -> None:
-    if self.CP_SP.pcmCruiseSpeed:
+    # with openpilot longitudinal there is no ICBM setting: Speed Limit Assist turns the presses on
+    if self.with_long:
+      if self.frame % MODE_UPDATE_FRAMES == 0:
+        self.follow_limit = self.params.get("SpeedLimitMode", return_default=True) == SpeedLimitMode.assist
+      self.frame += 1
+    elif self.CP_SP.pcmCruiseSpeed:
       return
 
     self.is_metric = is_metric

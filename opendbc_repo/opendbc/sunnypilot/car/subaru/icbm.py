@@ -122,8 +122,10 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
                   BUTTON_RES_FINE if increase else BUTTON_SET_FINE))
     return out
 
-  def button_for(self, CC_SP, CS, frame: int) -> int:
-    """Return the Cruise_Button value to send this cycle, or BUTTON_NONE."""
+  def button_for(self, CC_SP, CS, frame: int, allowed: bool = True) -> int:
+    """Return the Cruise_Button value to send this cycle, or BUTTON_NONE.
+
+    Not allowed still watches the driver's presses, so none goes unseen."""
     icbm = getattr(CC_SP, "intelligentCruiseButtonManagement", None)
     if icbm is None:
       return BUTTON_NONE
@@ -138,7 +140,7 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
                              curve=v_target % 1 == CURVE_MARK)
 
     # Only ever nudge a cruise system that is actually engaged.
-    if icbm.sendButton == SendButtonState.none or not engaged:
+    if icbm.sendButton == SendButtonState.none or not engaged or not allowed:
       return BUTTON_NONE
 
     # Preglobal Subaru publishes no cruise buttonEvents, so the shared controller's
