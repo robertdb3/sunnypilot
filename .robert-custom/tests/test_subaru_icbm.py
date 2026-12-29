@@ -309,6 +309,49 @@ class TestDriverHold(unittest.TestCase):
     self.assertEqual(car.cluster, 55)
 
 
+class TestCurves(unittest.TestCase):
+  """The shared controller lowers the target for a curve and marks it, so it does not count as a new limit."""
+
+  def test_slows_and_comes_back(self):
+    car = _Car(cluster=65, target=63)
+    car.run(5)
+    car.target = 55 + icbm.CURVE_MARK
+    car.run(5)
+    self.assertEqual((car.cluster, car.icbm_presses), (55, 2))
+    car.target = 63
+    car.run(5)
+    self.assertEqual((car.cluster, car.icbm_presses), (65, 4))
+
+  def test_a_speed_the_driver_chose_is_left_alone(self):
+    car = _Car(cluster=65, target=63)
+    car.run(2)
+    car.driver_tap(icbm.BUTTON_RES_COARSE)
+    for target in (55 + icbm.CURVE_MARK, 63):
+      car.target = target
+      car.run(20)
+      self.assertEqual((car.cluster, car.icbm_presses), (70, 0))
+
+  def test_speeding_back_up_in_a_curve_is_the_drivers_call(self):
+    car = _Car(cluster=65, target=63)
+    car.run(2)
+    car.target = 60 + icbm.CURVE_MARK
+    car.run(3)
+    self.assertEqual(car.cluster, 60)
+    car.driver_tap(icbm.BUTTON_RES_COARSE)
+    car.run(20)
+    self.assertEqual((car.cluster, car.icbm_presses), (65, 1))
+
+  def test_a_new_limit_during_a_curve_still_ends_the_hold(self):
+    car = _Car(cluster=65, target=63)
+    car.run(2)
+    car.driver_tap(icbm.BUTTON_RES_COARSE)
+    car.target = 45 + icbm.CURVE_MARK
+    car.run(5)
+    car.target = 51
+    car.run(10)
+    self.assertEqual(car.cluster, 50)
+
+
 class TestFineStep(unittest.TestCase):
   def test_disabled_by_default(self):
     """Coarse-only until the probe confirms a single frame of code 3/5 does the 1 mph action."""

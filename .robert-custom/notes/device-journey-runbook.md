@@ -809,7 +809,8 @@ only: `card`, the planner and ICBM still see the values they saw before.
 
 ### 21. Onroad display refresh (`0022`)
 
-Cosmetic, and the last patch, so dropping it from `apply_candidate.sh` is safe if upstream drift breaks it.
+Cosmetic, and nothing later depends on it, so dropping it from `apply_candidate.sh` is safe if upstream
+drift breaks it.
 
 - Turn signals and blind spots moved from beside the speed to the screen edge they are about
   (`edge_signals.py`): green chevrons for a signal, an orange glow for a car in the blind spot, and red with
@@ -823,6 +824,29 @@ Cosmetic, and the last patch, so dropping it from `apply_candidate.sh` is safe i
 **Drawing cost** on x86, same frame before and after: 11.8 → 11.1 ms normally, and 11.9 → 13.2 ms at worst
 (signalling toward a car in the blind spot). Not yet measured on the device with the software renderer. After
 the first drive compare `uiDebug.frameTimeMillis` (should stay at 50) and `cpuTimeMillis`.
+
+### 22. Slowing for curves through the cruise buttons (`0023`), off by default
+
+On I-75 (2026-12-28) steering sat at 100% of its allowed torque through a curve at 68 mph on the dash: about 2.6
+m/s² of cornering where about 3.1 was needed. That limit is in the safety code and stays. Going slower is the fix.
+
+**Turn it on** with *Smart Cruise Control - Vision* (Settings → Cruise). ICBM has to be on, with a known speed limit.
+`curve_slowdown.py` takes SCC-V's predicted lateral acceleration and, before a curve needing more than 2.2 m/s²,
+lowers ICBM's target by 5 or at most 10 mph, then restores it once the road ahead has been clear for 7 s. Above
+45 mph only. The onroad screen shows CURVE while it is doing it.
+
+- It never raises the target, and never touches a set speed you chose (that waits for the next limit change).
+- The target carries `+0.25` while a curve is lowering it, so the Subaru port doesn't take it for a new limit.
+  The structs are prebuilt; a new field is what crashed `card` in symptom 10.
+- **`SPEED_OVER_SET = 1.05`:** this car's `vEgo` reads 5% above GPS at every speed from 25 to 80 mph (414 samples,
+  2026-12-28), and settles 4-5% above the set speed. If `wheelSpeedFactor` is ever corrected, change this too.
+- After a tap the car waits about 1 s, then loses 1.5-2 mph per second.
+
+Replayed on 51 minutes of the curviest highway driving on the device: 6 slowdowns, about 2 minutes slowed in total,
+and time above 2.5 m/s² down from 7.4 to 1.0 s. That uses a simple model of how the car slows, not the real car.
+A curve the model sees late, or one that needs more than 10 mph off, will still need you.
+
+**Check after the first drive:** when each slowdown began, whether it was needed, and whether the set speed came back.
 
 ## The reboot/recovery lesson
 
@@ -871,8 +895,8 @@ again. ACC availability follows the same factory main state.
 
 Expected behavior: it changes the stock set speed only while the system is enabled and ready. It
 does nothing on an invalid/missing limit or during driver button input. After you change the set
-speed yourself, it waits for the next speed-limit change before touching it again. SCC-V/SCC-M tags do not
-become stock button targets.
+speed yourself, it waits for the next speed-limit change before touching it again. SCC-M tags do not
+become stock button targets. SCC-V can only lower the target for a curve (symptom 22).
 
 Current behavior uses the stock short/coarse 5 mph action. There is no working fine-step toggle in
 the known-good build; the attempted implementation was reverted after the `card` crash described

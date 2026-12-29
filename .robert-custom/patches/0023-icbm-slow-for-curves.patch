@@ -1,0 +1,242 @@
+diff --git a/opendbc_repo/opendbc/sunnypilot/car/subaru/icbm.py b/opendbc_repo/opendbc/sunnypilot/car/subaru/icbm.py
+index fda26ca..839cdf6 100644
+--- a/opendbc_repo/opendbc/sunnypilot/car/subaru/icbm.py
++++ b/opendbc_repo/opendbc/sunnypilot/car/subaru/icbm.py
+@@ -33,6 +33,10 @@ COARSE_SNAP = 5          # mph the coarse tap snaps to
+ # display-unit target against a m/s cluster speed would be off by the conversion factor. It also
+ # keeps this correct for a metric car, where both sides are simply kph instead.
+ 
++# The shared controller adds this to a target it lowered for a curve (curve_slowdown.py). It is not a new speed
++# limit, so it must not end the driver's own set speed. Rounding the target drops it.
++CURVE_MARK = 0.25
++
+ # ES_Distance goes out every 5 frames (20 Hz), so a press occupies one 50 ms slot.
+ PRESS_CONFIRM_TIMEOUT = 1.2    # s to wait for the set speed to move before assuming the tap was lost
+ DRIVER_COOLDOWN = 1.0          # s to stay out of the way after the driver touches a button
+@@ -69,7 +73,8 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
+   deadband, and settles on the closest reachable set speed.
+ 
+   A set speed the driver chose wins until the target changes. Without that, slowing down for rain
+-  or traffic lasts about a second before ICBM taps the speed back up to the limit.
++  or traffic lasts about a second before ICBM taps the speed back up to the limit. Slowing for a
++  curve is not a new target: it leaves a driver's set speed alone, and does not end the hold.
+   """
+ 
+   def __init__(self, CP, CP_SP):
+@@ -83,10 +88,11 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
+     self.driver_hold = False
+     self.target_last = 0
+ 
+-  def _update_driver_hold(self, target: int, cluster: int, pressed: bool, engaged: bool, frame: int) -> None:
++  def _update_driver_hold(self, target: int, cluster: int, pressed: bool, engaged: bool, frame: int,
++                          curve: bool = False) -> None:
+     """Hold off once the driver changes the set speed, until the target itself changes."""
+     # A missing limit arrives as 0. The same limit coming back after a gap in the map data is not a change.
+-    if target > 0:
++    if target > 0 and not curve:
+       if self.target_last > 0 and target != self.target_last:
+         self.driver_hold = False
+       self.target_last = target
+@@ -122,12 +128,14 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
+     if icbm is None:
+       return BUTTON_NONE
+ 
+-    target = round(getattr(icbm, "vTarget", 0.0))
++    v_target = getattr(icbm, "vTarget", 0.0)
++    target = round(v_target)
+     cluster = round(getattr(icbm, "vCruiseCluster", 0.0))
+     engaged = CS.out.cruiseState.enabled
+ 
+     # Runs every cycle, before anything returns, so no press or limit change goes unseen.
+-    self._update_driver_hold(target, cluster, CS.cruise_button != BUTTON_NONE, engaged, frame)
++    self._update_driver_hold(target, cluster, CS.cruise_button != BUTTON_NONE, engaged, frame,
++                             curve=v_target % 1 == CURVE_MARK)
+ 
+     # Only ever nudge a cruise system that is actually engaged.
+     if icbm.sendButton == SendButtonState.none or not engaged:
+diff --git a/openpilot/selfdrive/selfdrived/selfdrived.py b/openpilot/selfdrive/selfdrived/selfdrived.py
+index c9ed0b2..3c56fa9 100755
+--- a/openpilot/selfdrive/selfdrived/selfdrived.py
++++ b/openpilot/selfdrive/selfdrived/selfdrived.py
+@@ -680,7 +680,7 @@ class SelfdriveD:
+     icbm = ss_sp.intelligentCruiseButtonManagement
+     icbm.state = self.icbm.state
+     icbm.sendButton = self.icbm.cruise_button
+-    icbm.vTarget = self.icbm.v_target
++    icbm.vTarget = self.icbm.v_target_published
+     icbm.vCruiseCluster = self.icbm.v_cruise_cluster
+ 
+     rw = ss_sp.recklessWatch
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/smart_cruise_control.py b/openpilot/selfdrive/ui/sunnypilot/onroad/smart_cruise_control.py
+index 3d64ac7..8601466 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/onroad/smart_cruise_control.py
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/smart_cruise_control.py
+@@ -7,7 +7,9 @@ See the LICENSE.md file in the root directory for more details.
+ import raylib_nb as rl
+ 
+ from openpilot.selfdrive.ui.onroad.hud_renderer import COLORS
++from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import car_owns_set_speed
+ from openpilot.selfdrive.ui.ui_state import ui_state
++from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.curve_slowdown import CURVE_MARK
+ from openpilot.system.ui.lib.application import gui_app, FontWeight
+ from openpilot.system.ui.lib.text_measure import measure_text_cached
+ from openpilot.system.ui.sunnypilot.lib.utils import AlertFadeAnimator
+@@ -19,6 +21,7 @@ class SmartCruiseControlRenderer(Widget):
+     super().__init__()
+     self.vision_enabled = False
+     self.vision_active = False
++    self.vision_label = "SCC-V"
+     self.map_enabled = False
+     self.map_active = False
+     self.long_override = False
+@@ -37,6 +40,11 @@ class SmartCruiseControlRenderer(Widget):
+ 
+       self.vision_enabled = vision.enabled
+       self.vision_active = vision.active
++      if car_owns_set_speed(ui_state.CP, ui_state.CP_SP):
++        # it can only slow this car through the cruise buttons, so show it only while it is doing that
++        self.vision_enabled = sm["selfdriveStateSP"].intelligentCruiseButtonManagement.vTarget % 1 == CURVE_MARK
++        self.vision_active = False
++        self.vision_label = "CURVE"
+       self.map_enabled = map_.enabled
+       self.map_active = map_.active
+ 
+@@ -98,7 +106,7 @@ class SmartCruiseControlRenderer(Widget):
+ 
+     if self.vision_enabled:
+       alpha = self._vision_fade.alpha if self.vision_active else 1.0
+-      self._draw_icon(rect.x + rect.width / 2, rect.height, x_offset, y_scc_v, "SCC-V", alpha)
++      self._draw_icon(rect.x + rect.width / 2, rect.height, x_offset, y_scc_v, self.vision_label, alpha)
+ 
+     if self.map_enabled:
+       alpha = self._map_fade.alpha if self.map_active else 1.0
+diff --git a/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py b/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py
+index 4d1a244..eaef5c3 100644
+--- a/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py
++++ b/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py
+@@ -11,6 +11,7 @@ from opendbc.car.structs import car
+ from opendbc.car import structs, apply_hysteresis
+ from openpilot.common.constants import CV
+ from openpilot.common.realtime import DT_CTRL
++from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.curve_slowdown import CURVE_MARK, CurveSlowdown
+ from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import get_minimum_set_speed
+ from openpilot.sunnypilot.selfdrive.car.cruise_ext import CRUISE_BUTTON_TIMER, update_manual_button_timers
+ 
+@@ -36,6 +37,7 @@ class IntelligentCruiseButtonManagement:
+     self.CP_SP = CP_SP
+ 
+     self.v_target = 0
++    self.v_target_published = 0.0
+     self.v_cruise_cluster = 0
+     self.v_cruise_min = 0
+     self.cruise_button = SendButtonState.none
+@@ -50,6 +52,9 @@ class IntelligentCruiseButtonManagement:
+ 
+     self.cruise_button_timers = CRUISE_BUTTON_TIMER
+ 
++    # only the preglobal Subaru port knows CURVE_MARK, and the speeds in there were measured on that car
++    self.curve_slowdown = CurveSlowdown(DT_CTRL) if CP.brand == "subaru" else None
++
+   @property
+   def v_cruise_equal(self) -> bool:
+     return self.v_target == self.v_cruise_cluster
+@@ -70,6 +75,15 @@ class IntelligentCruiseButtonManagement:
+     self.v_target_ms_last = apply_hysteresis(target, self.v_target_ms_last, HYST_GAP * ms_conv)
+ 
+     self.v_target = round(self.v_target_ms_last * speed_conv)
++    self.v_target_published = float(self.v_target)
++    if self.curve_slowdown is not None:
++      vision = LP_SP.smartCruiseControl.vision
++      curve_target = self.curve_slowdown.update(vision.enabled and CS.cruiseState.enabled, self.v_target, CS.vEgo * speed_conv,
++                                                vision.maxPredictedLateralAccel, self.is_metric)
++      if curve_target is not None and curve_target < self.v_target:
++        self.v_target = curve_target
++        self.v_target_published = curve_target + CURVE_MARK
++
+     self.v_cruise_min = get_minimum_set_speed(self.is_metric)
+     self.v_cruise_cluster = round(CS.cruiseState.speedCluster * speed_conv)
+ 
+diff --git a/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/curve_slowdown.py b/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/curve_slowdown.py
+new file mode 100644
+index 0000000..4bab12f
+--- /dev/null
++++ b/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/curve_slowdown.py
+@@ -0,0 +1,78 @@
++"""
++Lowers the button manager's target before a curve that is too sharp for the current speed, and puts it back after.
++
++Meant for cars where openpilot only moves the stock cruise set speed, in steps of 5. It uses the lateral
++acceleration that Smart Cruise Control - Vision predicts, and that toggle turns it on.
++
++It only ever lowers the target below the speed limit, never by more than MAX_DROP, and the car still picks its own
++braking. It softens a curve. It does not guarantee the car can hold one.
++
++Speeds here are whole display units (mph or kph), like the set speed. No openpilot imports: the fork's build tests
++this file on plain python.
++"""
++import math
++
++STEP = 5                 # the set speed moves in multiples of this
++MAX_LAT_ACCEL = 2.2      # m/s^2 to aim for. Steering ran out at about 2.6 on this car
++MAX_DROP = 10            # never go further than this below the speed ICBM would otherwise settle on
++MIN_SPEED = {False: 45, True: 70}   # below this, predictions are mostly junctions and turns
++
++# This car's vEgo reads 5% above GPS at every speed, and it settles 4-5% above the cruise set speed.
++# The prediction is in vEgo terms, so convert before comparing it with a set speed.
++SPEED_OVER_SET = 1.05
++
++CONFIRM_TIME = 0.3       # s the prediction has to call for a lower speed
++RELEASE_TIME = 7.0       # s the road ahead has to stay clear before speeding up again: curves come in groups
++RELEASE_MARGIN = 5       # ...and by how much it has to be clear
++
++# Added to the published target so the car port can tell a curve from a new speed limit: a new limit ends a
++# driver's own set speed, a curve must not. The structs are prebuilt, so there is no field for it. The port rounds
++# this away, and a quarter is exact in Float32.
++CURVE_MARK = 0.25
++
++
++def nearest_step(speed: float) -> int:
++  return int(math.floor(speed / STEP + 0.5) * STEP)
++
++
++class CurveSlowdown:
++  def __init__(self, dt: float):
++    self.dt = dt
++    self.reset()
++
++  def reset(self) -> None:
++    self.target: int | None = None
++    self._pending: int | None = None
++    self._confirm = 0.0
++    self._clear = 0.0
++
++  def update(self, enabled: bool, limit: int, v_ego: float, predicted_lat_accel: float, is_metric: bool) -> int | None:
++    """The lowered target, or None when there is no curve to slow for"""
++    if not enabled or limit <= 0 or not math.isfinite(predicted_lat_accel) or not math.isfinite(v_ego):
++      self.reset()
++      return None
++
++    base = nearest_step(limit)
++    if self.target is None and v_ego < MIN_SPEED[is_metric]:
++      self._pending, self._confirm = None, 0.0
++      return None
++
++    curve_speed = v_ego * math.sqrt(MAX_LAT_ACCEL / max(predicted_lat_accel, 0.05)) / SPEED_OVER_SET
++    wanted = max(int(curve_speed // STEP) * STEP, base - MAX_DROP)
++
++    # lower, once the prediction has asked for it long enough. The mildest request in that time counts
++    if wanted < (base if self.target is None else self.target):
++      self._pending = wanted if self._pending is None else max(self._pending, wanted)
++      self._confirm += self.dt
++      if self._confirm >= CONFIRM_TIME:
++        self.target = self._pending
++        self._pending, self._confirm = None, 0.0
++    else:
++      self._pending, self._confirm = None, 0.0
++
++    # restore in one go, once the road ahead has been clear for a while
++    if self.target is not None:
++      self._clear = self._clear + self.dt if curve_speed >= base + RELEASE_MARGIN else 0.0
++      if self._clear >= RELEASE_TIME or self.target >= base:
++        self.reset()
++    return self.target
