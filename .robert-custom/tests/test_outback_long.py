@@ -8,7 +8,7 @@ run here too, once with its engine and once with this car's.
 What has to stay true:
   - toggle off, or an engine nobody measured: the car's CAN output is the stock set, and safety gets no LONG flag
   - this car's engine gets its own tune, and the PR's engine is untouched by the additions
-  - ICBM never presses a button while openpilot has the gas and brake
+  - with openpilot longitudinal, ICBM never presses a button near a stop (0027)
   - a mild slow-down doesn't shut the throttle, which this car would answer with twice the deceleration asked for
 """
 import os
@@ -78,16 +78,21 @@ class TestAvailability(unittest.TestCase):
 
 
 class TestIcbm(unittest.TestCase):
-  def pressed(self, alpha_long):
+  def allowed(self, alpha_long, v_ego):
     CI = interface(alpha_long)
-    with patch.object(carcontroller.IntelligentCruiseButtonManagementInterface, "button_for", return_value=2) as button_for:
-      CI.CC.main_cruise = SimpleNamespace(update=lambda *a: None, should_restore=lambda *a: False, mocked_press=lambda *a: None)
-      drive(CI, 20)
-      return button_for.called
+    CI.CC.main_cruise = SimpleNamespace(update=lambda *a: None, should_restore=lambda *a: False, mocked_press=lambda *a: None)
+    CI.update([(0, [])])
+    CI.CS.out = structs.CarState(vEgo=v_ego)
+    CC = structs.CarControl(enabled=True, longActive=True).as_reader()
+    with patch.object(carcontroller.IntelligentCruiseButtonManagementInterface, "button_for", return_value=0) as button_for:
+      CI.CC.update(CC, structs.CarControlSP(), CI.CS, 0)
+    button_for.assert_called_once()  # always asked, so it sees every press the driver makes
+    return button_for.call_args.kwargs["allowed"]
 
-  def test_never_presses_with_openpilot_longitudinal(self):
-    self.assertTrue(self.pressed(alpha_long=False))
-    self.assertFalse(self.pressed(alpha_long=True))
+  def test_presses_with_openpilot_longitudinal_only_when_moving(self):
+    for v_ego, alpha in ((0., False), (4., False), (5., True), (30., True)):
+      self.assertEqual(alpha, self.allowed(True, v_ego), v_ego)
+      self.assertTrue(self.allowed(False, v_ego), v_ego)
 
 
 class TestThisEngine(unittest.TestCase):

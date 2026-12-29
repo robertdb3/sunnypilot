@@ -367,5 +367,16 @@ class TestFineStep(unittest.TestCase):
       icbm.FINE_STEP_ENABLED = False
 
 
+class TestNotAllowed(unittest.TestCase):
+  def test_no_press_but_the_drivers_press_still_counts(self):
+    i = _iface()
+    up = _CCSP(_SendButtonState.increase, target_mph=55, cluster_mph=40)
+    self.assertEqual(icbm.BUTTON_NONE, i.button_for(up, _CS(), 5_000, allowed=False))
+    i.button_for(up, _CS(cruise_button=4), 5_005, allowed=False)
+    i.button_for(_CCSP(_SendButtonState.increase, target_mph=55, cluster_mph=45), _CS(), 5_010, allowed=False)
+    self.assertTrue(i.driver_hold)
+    self.assertEqual(icbm.BUTTON_NONE, i.button_for(_CCSP(_SendButtonState.increase, target_mph=55, cluster_mph=45), _CS(), 6_000))
+
+
 if __name__ == "__main__":
   unittest.main(verbosity=2)

@@ -717,7 +717,11 @@ different binary.
 **Turning it on:** use the card at the top of the home screen (`0025`). Green is ICBM, orange is Alpha. Tapping
 ICBM there also turns the ICBM setting back on, which turning Alpha on deletes. The Developer toggle does not. The
 Alpha side is greyed out until the car has been started once on this build, because the comma reads what the car
-supports at each start. SCC-V/SCC-M and Speed Limit Assist act through the planner while Alpha is on.
+supports at each start. SCC-V/SCC-M act through the planner while Alpha is on.
+
+**Speed limits in Alpha (`0027`):** with Speed Limit Mode on Assist, the comma presses SET/RES to keep EyeSight's set
+speed at the limit plus the offset, as ICBM does. That set speed is openpilot's maximum. A set speed the driver picks
+stays until the limit changes. No presses below 10 mph. Upstream's "set to 70/80 to engage" step is gone on this car.
 
 **First tests, in order:** toggle off, a normal drive. Then toggle on in an empty, flat lot: engage at 10 – 20 mph,
 a gentle stop, pulling away, cancelling with the brake and with the stalk. Then quiet roads. Stop at the first

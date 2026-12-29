@@ -1,0 +1,147 @@
+Alpha: keep the set speed at the speed limit with button presses, like ICBM
+
+TEST BRANCH ONLY, on top of 0020. EyeSight's cruise stays engaged under openpilot longitudinal and keeps the set
+speed, which is openpilot's maximum. Upstream's Speed Limit Assist can't change it on these cars, so it asks for a
+set speed of 70 or 80 and limits in software. If that dropped out, or the comma lost power, 70 or 80 would be the
+speed left. ICBM's presses work here too, so the set speed is the real maximum instead:
+  - on while Speed Limit Mode is Assist, with ICBM's own rules: a set speed the driver picks stays until the limit
+    changes, and no limit means no presses
+  - no presses below 10 mph, because RES also tells EyeSight to leave a stop
+  - Speed Limit Assist no longer asks for 70 or 80, and sets no second limit
+
+diff --git a/opendbc_repo/opendbc/car/subaru/carcontroller.py b/opendbc_repo/opendbc/car/subaru/carcontroller.py
+index 319b8df6..72a55491 100644
+--- a/opendbc_repo/opendbc/car/subaru/carcontroller.py
++++ b/opendbc_repo/opendbc/car/subaru/carcontroller.py
+@@ -17,2 +17,3 @@ MAX_STEER_RATE = 25  # deg/s
+ MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
++LONG_PRESS_MIN_SPEED = 4.5  # m/s, 10 mph
+ 
+@@ -140,4 +141,6 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
+         # match the stock ACC set speed to the speed limit by tapping SET / RES.
+-        # Never with openpilot longitudinal, which follows the limit itself
+-        elif self.long is None and (icbm_button := IntelligentCruiseButtonManagementInterface.button_for(self, CC_SP, CS, self.frame)):
++        # openpilot longitudinal uses that set speed as its maximum. There, not while stopping or pulling away:
++        # RES also tells EyeSight to leave a stop
++        elif (icbm_button := IntelligentCruiseButtonManagementInterface.button_for(
++            self, CC_SP, CS, self.frame, allowed=self.long is None or CS.out.vEgo > LONG_PRESS_MIN_SPEED)):
+           cruise_button = icbm_button
+diff --git a/opendbc_repo/opendbc/sunnypilot/car/subaru/icbm.py b/opendbc_repo/opendbc/sunnypilot/car/subaru/icbm.py
+index 839cdf64..3eb0813b 100644
+--- a/opendbc_repo/opendbc/sunnypilot/car/subaru/icbm.py
++++ b/opendbc_repo/opendbc/sunnypilot/car/subaru/icbm.py
+@@ -124,4 +124,6 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
+ 
+-  def button_for(self, CC_SP, CS, frame: int) -> int:
+-    """Return the Cruise_Button value to send this cycle, or BUTTON_NONE."""
++  def button_for(self, CC_SP, CS, frame: int, allowed: bool = True) -> int:
++    """Return the Cruise_Button value to send this cycle, or BUTTON_NONE.
++
++    Not allowed still watches the driver's presses, so none goes unseen."""
+     icbm = getattr(CC_SP, "intelligentCruiseButtonManagement", None)
+@@ -140,3 +142,3 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
+     # Only ever nudge a cruise system that is actually engaged.
+-    if icbm.sendButton == SendButtonState.none or not engaged:
++    if icbm.sendButton == SendButtonState.none or not engaged or not allowed:
+       return BUTTON_NONE
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py b/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
+index 2ecd6be4..2d9bbc31 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
+@@ -16,2 +16,3 @@ from openpilot.selfdrive.ui.onroad.hud_renderer import UI_CONFIG
+ from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import SetSpeedMotion, car_owns_set_speed, set_speed_kph
++from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import presses_with_openpilot_long
+ from openpilot.selfdrive.ui.ui_state import ui_state
+@@ -175,3 +176,4 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+     )
+-    self.car_owns_set_speed = car_owns_set_speed(ui_state.CP, ui_state.CP_SP)
++    self.car_owns_set_speed = car_owns_set_speed(ui_state.CP, ui_state.CP_SP) or \
++                              (ui_state.CP is not None and presses_with_openpilot_long(ui_state.CP))
+     if self.car_owns_set_speed:
+diff --git a/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py b/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py
+index eaef5c37..6fbcd96d 100644
+--- a/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py
++++ b/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/controller.py
+@@ -12,6 +12,8 @@ from opendbc.car import structs, apply_hysteresis
+ from openpilot.common.constants import CV
++from openpilot.common.params import Params
+ from openpilot.common.realtime import DT_CTRL
+ from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.curve_slowdown import CURVE_MARK, CurveSlowdown
+-from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import get_minimum_set_speed
++from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import get_minimum_set_speed, presses_with_openpilot_long
+ from openpilot.sunnypilot.selfdrive.car.cruise_ext import CRUISE_BUTTON_TIMER, update_manual_button_timers
++from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
+ 
+@@ -25,2 +27,3 @@ HYST_GAP = 0.0  # currently disabled; TODO-SP: might need to be brand-specific
+ INACTIVE_TIMER = 0.4
++MODE_UPDATE_FRAMES = 300  # 3 s
+ 
+@@ -55,3 +58,8 @@ class IntelligentCruiseButtonManagement:
+     # only the preglobal Subaru port knows CURVE_MARK, and the speeds in there were measured on that car
+-    self.curve_slowdown = CurveSlowdown(DT_CTRL) if CP.brand == "subaru" else None
++    # with openpilot longitudinal the planner slows for curves itself
++    self.with_long = presses_with_openpilot_long(CP)
++    self.curve_slowdown = CurveSlowdown(DT_CTRL) if CP.brand == "subaru" and not self.with_long else None
++    self.params = Params()
++    self.frame = 0
++    self.follow_limit = False
+ 
+@@ -141,6 +149,11 @@ class IntelligentCruiseButtonManagement:
+ 
+-    self.is_ready = ready and self.target_valid and not button_pressed
++    self.is_ready = ready and self.target_valid and not button_pressed and (self.follow_limit or not self.with_long)
+ 
+   def run(self, CS: car.CarState, CC: car.CarControl, LP_SP: custom.LongitudinalPlanSP, is_metric: bool) -> None:
+-    if self.CP_SP.pcmCruiseSpeed:
++    # with openpilot longitudinal there is no ICBM setting: Speed Limit Assist turns the presses on
++    if self.with_long:
++      if self.frame % MODE_UPDATE_FRAMES == 0:
++        self.follow_limit = self.params.get("SpeedLimitMode", return_default=True) == SpeedLimitMode.assist
++      self.frame += 1
++    elif self.CP_SP.pcmCruiseSpeed:
+       return
+diff --git a/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/helpers.py b/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/helpers.py
+index eb4bbdec..244f7866 100644
+--- a/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/helpers.py
++++ b/openpilot/sunnypilot/selfdrive/car/intelligent_cruise_button_management/helpers.py
+@@ -8 +8,7 @@ def get_minimum_set_speed(is_metric: bool) -> int:
+   return 30 if is_metric else 20
++
++
++def presses_with_openpilot_long(CP) -> bool:
++  """Preglobal Subaru with openpilot longitudinal: EyeSight's cruise stays on underneath and keeps the set speed, so
++  the buttons still work. The set speed is openpilot's maximum, and pressing keeps it at the speed limit."""
++  return CP.brand == "subaru" and CP.openpilotLongitudinalControl and CP.pcmCruise and bool(CP.flags & 16)  # SubaruFlags.PREGLOBAL
+diff --git a/openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py b/openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py
+index 40c8c6fd..21c3e260 100644
+--- a/openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py
++++ b/openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/speed_limit_assist.py
+@@ -16,2 +16,3 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
+ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
++from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import presses_with_openpilot_long
+ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+@@ -89,3 +90,5 @@ class SpeedLimitAssist:
+     self._state_prev = SpeedLimitAssistState.disabled
+-    self.pcm_op_long = CP.openpilotLongitudinalControl and CP.pcmCruise
++    # button presses keep the set speed at the limit there, and the set speed is already the maximum
++    self.limit_in_set_speed = presses_with_openpilot_long(CP)
++    self.pcm_op_long = CP.openpilotLongitudinalControl and CP.pcmCruise and not self.limit_in_set_speed
+ 
+@@ -129,3 +132,3 @@ class SpeedLimitAssist:
+   def get_v_target_from_control(self) -> float:
+-    if self._has_speed_limit:
++    if self._has_speed_limit and not self.limit_in_set_speed:
+       if self.pcm_op_long and self.is_enabled:
+diff --git a/openpilot/sunnypilot/selfdrive/selfdrived/events.py b/openpilot/sunnypilot/selfdrive/selfdrived/events.py
+index 304d1aa1..dc0373af 100644
+--- a/openpilot/sunnypilot/selfdrive/selfdrived/events.py
++++ b/openpilot/sunnypilot/selfdrive/selfdrived/events.py
+@@ -12,2 +12,3 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Pr
+   NoEntryAlert, ImmediateDisableAlert, EngagementAlert, AlertCallbackType, wrong_car_mode_alert
++from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import presses_with_openpilot_long
+ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD
+@@ -51,3 +52,3 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
+ 
+-  if CP.openpilotLongitudinalControl and CP.pcmCruise:
++  if CP.openpilotLongitudinalControl and CP.pcmCruise and not presses_with_openpilot_long(CP):
+     # PCM long
