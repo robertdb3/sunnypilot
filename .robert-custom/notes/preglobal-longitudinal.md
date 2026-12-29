@@ -308,7 +308,11 @@ maintenance-repo only and is not part of the installed tree.
 It prints measured ranges beside the global constants, the real brake-pressure→deceleration mapping,
 and a bus-2-versus-bus-0 consistency check. Those numbers turn §5 from a blank into a decision.
 
-## 9. Decision and implementation (2026-10-21): blended, not replaced
+## 9. Decision and implementation (2026-10-21): blended, not replaced (REMOVED)
+
+> **Removed 2026-12-29.** It made EyeSight fault in the car. Its replacement, and what it learned, is §10 on
+> branch `outback-long-test`. Note also that `Cruise_Throttle` is 13 bits wide, not 12, so the throttle ranges
+> above are too low.
 
 The owner chose to build it, in a form that sidesteps §6's worst tradeoff. openpilot does not replace
 EyeSight; it **blends** with it. Each EyeSight message is rebuilt as it arrives, and openpilot may only
