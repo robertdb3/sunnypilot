@@ -8,6 +8,7 @@ import time
 import raylib_nb as rl
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.layouts.home import HomeLayout, HomeLayoutState, HEAD_BUTTON_FONT_SIZE, REFRESH_INTERVAL, SPACING
+from openpilot.selfdrive.ui.sunnypilot.layouts.cruise_mode_card import CruiseModeCard
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.trips import TripsLayout
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
@@ -17,6 +18,8 @@ from openpilot.system.ui.widgets.label import gui_label
 
 BRAND_FONT_SIZE = 48
 BRAND_DESC_SPACING = 12
+CRUISE_MODE_HEIGHT = 190
+COMPACT_CARD_HEIGHT = 400  # below this a trips card has no room for its icons
 
 
 class HomeTrips(TripsLayout):
@@ -45,10 +48,12 @@ class HomeTrips(TripsLayout):
                (self._icon_distance, int(distance), tr("KM") if is_metric else tr("Miles")),
                (self._icon_hours, int(data.get("minutes", 0) / 60), tr("Hours")))
     col_width = width / len(columns)
-    top = y + (height - 250) / 2 + 25
+    compact = height < COMPACT_CARD_HEIGHT
+    top = y + (height - 160) / 2 - 60 if compact else y + (height - 250) / 2 + 25
     for i, (icon, value, unit) in enumerate(columns):
       col_x = x + i * col_width
-      rl.draw_texture_ex(icon, rl.Vector2(int(col_x + (col_width - icon.width) / 2), int(top + (80 - icon.height) / 2)), 0.0, 1.0, rl.WHITE)
+      if not compact:
+        rl.draw_texture_ex(icon, rl.Vector2(int(col_x + (col_width - icon.width) / 2), int(top + (80 - icon.height) / 2)), 0.0, 1.0, rl.WHITE)
       gui_label(rl.Rectangle(col_x, top + 90, col_width, 105), f"{value:,}", 100, font_weight=FontWeight.BOLD, alignment=TextAlignment.CENTER)
       gui_label(rl.Rectangle(col_x, top + 200, col_width, 50), unit, 44, rl.Color(160, 160, 160, 255), alignment=TextAlignment.CENTER)
     return y + height
@@ -58,11 +63,15 @@ class HomeLayoutSP(HomeLayout):
   def __init__(self):
     super().__init__()
     self._trips = HomeTrips()
+    self._cruise_mode = CruiseModeCard()
 
   def _render_home_content(self):
     # trips instead of the comma prime and Firehose panels. An unpaired device still needs the pairing button
     if ui_state.prime_state.is_paired():
-      self._trips.render(self.content_rect)
+      rect = self.content_rect
+      self._cruise_mode.render(rl.Rectangle(rect.x, rect.y, rect.width, CRUISE_MODE_HEIGHT))
+      used = CRUISE_MODE_HEIGHT + SPACING
+      self._trips.render(rl.Rectangle(rect.x, rect.y + used, rect.width, rect.height - used))
     else:
       super()._render_home_content()
 
