@@ -27,7 +27,7 @@ block higher, with the same signal semantics:
 | Role | Preglobal | Global | Key signals |
 |---|---|---|---|
 | Brake | `ES_Brake` **0x160** | 0x220 | `Brake_Pressure` (16-bit), `Cruise_Brake_Active`, `Cruise_Activated`, `Cruise_Brake_Lights` |
-| Throttle | `ES_Distance` **0x161** | 0x221 | `Cruise_Throttle` (12-bit), `Car_Follow`, `Close_Distance`, `Standstill`, `Cruise_Button` |
+| Throttle | `ES_Distance` **0x161** | 0x221 | `Cruise_Throttle` (13-bit, see §10), `Car_Follow`, `Close_Distance`, `Standstill`, `Cruise_Button` |
 | RPM | `ES_Status` **0x162** | 0x222 | `Cruise_RPM` (16-bit), `Cruise_Activated`, `Brake` |
 
 Source: `opendbc/dbc/generator/subaru/_subaru_preglobal_2015.dbc`. The 2018 Outback resolves to
@@ -194,6 +194,9 @@ port using it would command a large spurious deceleration at every speed. Observ
 spans **2 – 4063**, against global's 808 – 3400: both ends are wrong, and the top is near the 12-bit
 ceiling of 4095.
 
+> **Corrected 2026-12-29:** `Cruise_Throttle` is 13 bits wide, not 12. Values above 4095 wrapped round to small
+> ones, so this range and the table's top rows are too low. The real range is 808 – 4545 (see §10).
+
 **`Cruise_RPM` spans 100 – 3408.** An earlier highway-only reading suggested a floor of 1414; city
 data disproves that. Global's `RPM_MIN = 0` / `RPM_INACTIVE = 600` is not obviously wrong, but what
 this signal *means* on preglobal is still unestablished.
@@ -308,7 +311,10 @@ maintenance-repo only and is not part of the installed tree.
 It prints measured ranges beside the global constants, the real brake-pressure→deceleration mapping,
 and a bus-2-versus-bus-0 consistency check. Those numbers turn §5 from a blank into a decision.
 
-## 9. Decision and implementation (2026-10-21): blended, not replaced
+## 9. Decision and implementation (2026-10-21): blended, not replaced (RETIRED)
+
+> **Retired on this branch.** In the car, EyeSight faulted 0.54 s after the brakes reported cruise braking it had
+> not asked for, and stayed faulted until the ignition was off. §10 replaces it.
 
 The owner chose to build it, in a form that sidesteps §6's worst tradeoff. openpilot does not replace
 EyeSight; it **blends** with it. Each EyeSight message is rebuilt as it arrives, and openpilot may only
@@ -352,6 +358,51 @@ run. The tests replay the car's own logs through the real `CarInterface` and the
 toggle off is byte-identical to the previous code for 47,814 cycles, and pass-through is byte-exact for
 every camera message. Engaged, with openpilot's logged plan as the request, there are 0 rule violations
 and 0 panda rejections.
+
+## 10. Full longitudinal on a test branch (2026-12-29)
+
+Patch `0020` on branch `outback-long-test` is sunnypilot/opendbc PR #624 at `b4c734d6` (jubilant-slips, tested
+by its author on a 2019 Outback 2.5i), fitted around `0001`, `0004` and `0008`. **Not merged to `master`, so the
+daily build never picks it up. Not driven on this car.**
+
+**How it differs from §9.** openpilot sends its own throttle, RPM and brake instead of trimming EyeSight's. The
+fault is avoided by what the camera is told: it gets copies of `Brake_Type` and `Throttle` in which
+`Brake_Cruise_On` repeats the camera's own brake request, so it sees the reply it expects. The driver's pedals in
+those copies must match what the car really sent, and the panda enforces that. The one exception is a small gas
+tap below 2 m/s that releases the camera's standstill hold.
+
+**AEB.** When the camera starts a collision warning or AEB, the panda blocks openpilot's three messages and
+forwards the camera's until the event ends. openpilot can't claim AEB itself. The safety tests replay the author's
+logged events. None were recorded on this car.
+
+**Limits in the panda:** throttle 808 up to a speed-dependent ceiling (under 2 m/s² for every tuned engine), brake
+0 – 600, RPM 0 – 3600. The camera's top throttle bits must read 1; the author saw 2 command full throttle.
+
+**This car's engine (firmware `b5 22 40 70 07`)** needs its own table; without one, the toggle is unavailable.
+Fit to stock ACC on five drives and checked on three others: typical throttle miss 218 against 326 with the PR's
+engine table, RPM 127 against 323. Final numbers use all eight.
+- It holds speed with 200 – 400 more throttle than the PR's engine above 30 mph.
+- Throttle at or below about 1818 is fully shut. The PR draws one line from holding speed down to 808, which here
+  would slow the car nearly twice as hard as asked for small requests. `throttle_shut` stops the line at 1818.
+- openpilot's pitch reads 0.2 – 0.6 deg nose down on every drive. The tables include that offset on purpose.
+- **Below about 30 mph this car has almost no data** (0.7 minutes moving under 20 mph). Low-speed throttle, pulling
+  away and the final stop are the PR's numbers.
+
+**Checked on 33 recorded minutes, through the real `CarInterface` and the compiled safety code:**
+- Toggle off: byte-identical to the published build, 138,608 messages.
+- Toggle on: 118,812 throttle, RPM and brake messages. One of each was refused, on the frame where cruise switched
+  off with the camera still braking. All 296,959 copies to the camera were in order, changed only in the
+  acknowledgement, brake lamp, gas tap and parity bits.
+- Asked for the acceleration the car really had, throttle is within about 170 of EyeSight's on average above 11 mph,
+  and braking is close to EyeSight's.
+
+This is open loop. It can't show how the car, or EyeSight, reacts to being driven this way.
+
+**Residual risks:**
+- If the comma loses power or crashes with cruise on, the camera takes over from a state it was misled about and can
+  accelerate hard. The author reports this. Be ready to brake.
+- EyeSight believes its own brake requests are being met. If it faults, AEB is off until the ignition is cycled.
+- No radar: following distance comes from the camera model alone.
 
 ## Related
 

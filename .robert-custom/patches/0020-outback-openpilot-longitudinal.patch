@@ -1,0 +1,1438 @@
+Outback openpilot longitudinal: gas and brake from openpilot, with the camera's AEB kept
+
+TEST BRANCH ONLY. Replaces blended longitudinal, which could only add braking and made EyeSight fault.
+
+This is sunnypilot/opendbc PR #624 at b4c734d6 by jubilant-slips (which includes #623), fitted around
+patches 0001, 0004 and 0008. Added here:
+  - a tune for this car's engine, fit to its own stock ACC drives
+  - throttle_shut: this engine is already shut at about 1818, not 808 (no effect on the PR's own engine)
+  - no ICBM button presses while openpilot has the gas and brake
+
+Off unless "sunnypilot Longitudinal Control (Alpha)" is on. When it is on, EyeSight gets copies of the
+car's Brake_Type and Throttle that acknowledge the camera's own requests instead of what the car really did.
+
+diff --git a/opendbc_repo/opendbc/car/subaru/carcontroller.py b/opendbc_repo/opendbc/car/subaru/carcontroller.py
+index 887fafe5..319b8df6 100644
+--- a/opendbc_repo/opendbc/car/subaru/carcontroller.py
++++ b/opendbc_repo/opendbc/car/subaru/carcontroller.py
+@@ -4,6 +4,7 @@ from opendbc.car import Bus, make_tester_present_msg
+ from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
+ from opendbc.car.interfaces import CarControllerBase
+ from opendbc.car.subaru import subarucan
++from opendbc.car.subaru.longitudinal import LongController, get_long_tune, preglobal_aeb_event
+ from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
+ 
+ from opendbc.sunnypilot.car.subaru.icbm import IntelligentCruiseButtonManagementInterface
+@@ -30,6 +31,23 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
+     self.p = CarControllerParams(CP)
+     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+ 
++    self.long = None
++    if CP.openpilotLongitudinalControl and CP.flags & SubaruFlags.PREGLOBAL:
++      long_tune = get_long_tune(CP.carFingerprint, CP.carFw)
++      assert long_tune is not None
++      self.long = LongController(long_tune)
++    self.relay_counter_last: dict[str, float] = {}
++
++  def unrelayed(self, name, CS):
++    # The camera faults if a counter skips or repeats, so relay each message once and in order
++    msgs = CS.relay_msgs[name]
++    counters = [msg["COUNTER"] for msg in msgs]
++    last = self.relay_counter_last.get(name)
++    msgs = msgs[counters.index(last) + 1 if last in counters else 0:]
++    if msgs:
++      self.relay_counter_last[name] = msgs[-1]["COUNTER"]
++    return msgs
++
+   def update(self, CC, CC_SP, CS, now_nanos):
+     actuators = CC.actuators
+     hud_control = CC.hudControl
+@@ -82,6 +100,15 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
+ 
+     # *** alerts and pcm cancel ***
+     if self.CP.flags & SubaruFlags.PREGLOBAL:
++      if self.long is not None:
++        self.long.update(CC, CS, preglobal_aeb_event(CS))
++
++        # The camera faults if the car doesn't respond to its commands, so send it the response it expects
++        for msg in self.unrelayed("Brake_Type", CS):
++          can_sends.append(subarucan.create_preglobal_brake_type(self.packer, msg, CS.es_brake_msg))
++        for msg in self.unrelayed("Throttle", CS):
++          can_sends.append(subarucan.create_preglobal_throttle(self.packer, msg, self.long.gas_tap))
++
+       driver_main_pressed = CS.cruise_button == 1
+       self.main_cruise.update(self.frame, CS.out.cruiseState.available, driver_main_pressed)
+ 
+@@ -110,8 +137,9 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
+         elif self.main_cruise.should_restore(CS.out.cruiseState.available, CS.ready):
+           cruise_button = 1
+           mocked_main_press = True
+-        # match the stock ACC set speed to the speed limit by tapping SET / RES
+-        elif icbm_button := IntelligentCruiseButtonManagementInterface.button_for(self, CC_SP, CS, self.frame):
++        # match the stock ACC set speed to the speed limit by tapping SET / RES.
++        # Never with openpilot longitudinal, which follows the limit itself
++        elif self.long is None and (icbm_button := IntelligentCruiseButtonManagementInterface.button_for(self, CC_SP, CS, self.frame)):
+           cruise_button = icbm_button
+         else:
+           cruise_button = CS.cruise_button
+@@ -125,7 +153,13 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
+         if mocked_main_press:
+           self.main_cruise.mocked_press(self.frame)
+ 
+-        can_sends.append(subarucan.create_preglobal_es_distance(self.packer, cruise_button, CS.es_distance_msg))
++        can_sends.append(subarucan.create_preglobal_es_distance(self.packer, cruise_button, CS.es_distance_msg, self.long, CC.enabled))
++
++        if self.long is not None:
++          can_sends.append(subarucan.create_preglobal_es_status(self.packer, CS.es_status_msg, CC.longActive, self.long))
++          can_sends.append(subarucan.create_preglobal_es_brake(self.packer, CS.es_brake_msg, CC.longActive, self.long))
++          self.long.throttle_sent = self.long.throttle
++          self.long.brake_sent = self.long.brake
+ 
+     else:
+       if self.frame % 10 == 0:
+diff --git a/opendbc_repo/opendbc/car/subaru/carstate.py b/opendbc_repo/opendbc/car/subaru/carstate.py
+index 14a784f5..79e25c5c 100644
+--- a/opendbc_repo/opendbc/car/subaru/carstate.py
++++ b/opendbc_repo/opendbc/car/subaru/carstate.py
+@@ -20,6 +20,9 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
+ 
+     self.angle_rate_calulator = CanSignalRateCalculator(50)
+ 
++    # this update's messages from the car that openpilot relays to the camera
++    self.relay_msgs: dict[str, list[dict[str, float]]] = {"Brake_Type": [], "Throttle": []}
++
+   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
+     cp = can_parsers[Bus.pt]
+     cp_cam = can_parsers[Bus.cam]
+@@ -117,6 +120,16 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
+     if self.CP.flags & SubaruFlags.PREGLOBAL:
+       self.cruise_button = cp_cam.vl["ES_Distance"]["Cruise_Button"]
+       self.ready = not cp_cam.vl["ES_DashStatus"]["Not_Ready_Startup"]
++      if self.CP.openpilotLongitudinalControl:
++        self.es_brake_msg = copy.copy(cp_cam.vl["ES_Brake"])
++        self.es_status_msg = copy.copy(cp_cam.vl["ES_Status"])
++        ret.stockFcw = bool(self.es_brake_msg["PCB_Warning"] or self.es_brake_msg["PCB_Warning_2"])
++        ret.stockAeb = bool(self.es_brake_msg["PCB_Braking"]) and self.es_brake_msg["Brake_Pressure"] != 0
++
++        for name in self.relay_msgs:
++          _ = cp.vl[name]  # the parser adds the message on first read
++          frames = cp.vl_all[name]
++          self.relay_msgs[name] = [dict(zip(frames, values, strict=True)) for values in zip(*frames.values(), strict=True)]
+     else:
+       ret.steerFaultTemporary = cp.vl["Steering_Torque"]["Steer_Warning"] == 1
+       ret.cruiseState.nonAdaptive = cp_cam.vl["ES_DashStatus"]["Conventional_Cruise"] == 1
+diff --git a/opendbc_repo/opendbc/car/subaru/interface.py b/opendbc_repo/opendbc/car/subaru/interface.py
+index df69299c..e560d40c 100644
+--- a/opendbc_repo/opendbc/car/subaru/interface.py
++++ b/opendbc_repo/opendbc/car/subaru/interface.py
+@@ -3,6 +3,7 @@ from opendbc.car.disable_ecu import disable_ecu
+ from opendbc.car.interfaces import CarInterfaceBase
+ from opendbc.car.subaru.carcontroller import CarController
+ from opendbc.car.subaru.carstate import CarState
++from opendbc.car.subaru.longitudinal import get_long_tune
+ from opendbc.car.subaru.values import CAR, GLOBAL_ES_ADDR, SubaruFlags, SubaruSafetyFlags
+ 
+ 
+@@ -89,10 +90,15 @@ class CarInterface(CarInterfaceBase):
+     else:
+       raise ValueError(f"unknown car: {candidate}")
+ 
+-    # TODO: the longitudinal limits need to be speed-dependent, so alpha long is disabled for now
+-    # revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689
+-    ret.alphaLongitudinalAvailable = False
++    # TODO: the longitudinal limits need to be speed-dependent, so alpha long is disabled for the cars without a tune
++    # https://github.com/commaai/opendbc/pull/3689
++    long_tune = get_long_tune(candidate, car_fw)
++    ret.alphaLongitudinalAvailable = long_tune is not None
+     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
++    if long_tune is not None and ret.openpilotLongitudinalControl:
++      ret.carFw = car_fw  # the controller picks the engine's tune with it
++      ret.longitudinalActuatorDelay = long_tune.actuator_delay
++      ret.longitudinalTuning.kiBP, ret.longitudinalTuning.kiV = long_tune.ki
+ 
+     if ret.flags & SubaruFlags.GLOBAL_GEN2 and ret.openpilotLongitudinalControl:
+       ret.flags |= SubaruFlags.DISABLE_EYESIGHT.value
+diff --git a/opendbc_repo/opendbc/car/subaru/longitudinal.py b/opendbc_repo/opendbc/car/subaru/longitudinal.py
+new file mode 100644
+index 00000000..30048e6d
+--- /dev/null
++++ b/opendbc_repo/opendbc/car/subaru/longitudinal.py
+@@ -0,0 +1,258 @@
++import math
++from dataclasses import dataclass
++
++import numpy as np
++
++from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, DT_CTRL, rate_limit, structs
++from opendbc.car.common.filter_simple import FirstOrderFilter
++from opendbc.car.interfaces import ACCEL_MIN
++from opendbc.car.subaru.values import CAR, CarControllerParams
++
++Ecu = structs.CarParams.Ecu
++Table = tuple[list[float], list[float]]  # speeds (m/s), values
++
++THROTTLE_MIN = CarControllerParams.THROTTLE_MIN
++THROTTLE_INACTIVE = CarControllerParams.THROTTLE_INACTIVE
++BRAKE_MAX = CarControllerParams.BRAKE_MAX
++
++# Same curve as SUBARU_PG_MAX_GAS_LOOKUP in safety/modes/subaru_preglobal.h
++THROTTLE_MAX: Table = ([2., 5., 29.], [2550, 2916, 4250])
++THROTTLE_MAX_ABS = 4100
++
++ACCEL_RATE_LIMIT = 4.0 * DT_CTRL     # m/s^2 per frame
++LAUNCH_RELEASE_RATE = 15.0 * DT_CTRL # m/s^2 per frame, the stock camera releases its standstill hold in 0.15 s
++GRADE_ACCEL_MAX = 1.5                # m/s^2
++LAUNCH_STEP_FULL_ACCEL = 0.3         # m/s^2, request that gets the whole throttle step
++
++# Hysteresis on whether a deceleration is requested
++DECEL_REQ_ON, DECEL_REQ_OFF = -0.05, 0.35    # m/s^2
++# Close the throttle for any deceleration near a stop, where the car creeps against its own brake. Not at 5 mph:
++# holding it takes small requests that stay inside the hysteresis, and the car swung from 3.6 to 6.6 mph.
++DECEL_THROTTLE_KEEP: Table = ([1., 2.], [0., 1.])
++# Minimum brake to finish a stop, ramped in
++CRAWL_BRAKE: Table = ([0.8, 1.5], [130., 0.])
++CRAWL_BRAKE_RATE = 130. / 0.39 * DT_CTRL     # per frame
++
++BRAKE_ENGAGE, BRAKE_RELEASE = 30, 12         # below this it only drags
++FULL_BRAKE_SPAN = 0.5                        # m/s^2 above ACCEL_MIN, blends to BRAKE_MAX
++
++SHUT_SPAN = 0.1                              # m/s^2
++
++RPM_RATE_UP, RPM_RATE_DOWN = 2000. * DT_CTRL, 400. * DT_CTRL  # per frame
++
++# Brake lights, following the stock camera: a sustained brake that slows the car
++LAMP_BRAKE_ON, LAMP_BRAKE_OFF = 80, 20
++LAMP_ACCEL_ON, LAMP_ACCEL_OFF = -0.7, -0.4   # m/s^2
++LAMP_CRAWL_ON, LAMP_CRAWL_OFF = 5., 6.       # m/s, below this only the brake decides
++LAMP_FRAMES = round(0.4 / DT_CTRL)
++
++GAS_TAP_PEDAL = 5                            # raw, the only pedal value safety allows
++GAS_TAP_MAX_FRAMES = int(2. / DT_CTRL)
++
++
++@dataclass(frozen=True)
++class LongTune:
++  """What it takes to add an engine: tables fit to its own drives"""
++  engine_fw: tuple[bytes, ...]    # engines the tables were measured on, others can't enable longitudinal
++  actuator_delay: float           # s
++  ki: Table
++
++  throttle_hold: Table            # throttle that holds speed on a flat road
++  throttle_gain: Table            # extra throttle per m/s^2
++  throttle_step: Table            # extra throttle as soon as the car is asked to accelerate
++  coast_accel: Table              # m/s^2 with the throttle closed
++  throttle_closed_decel: Table    # m/s^2 of requested deceleration that closes the throttle
++
++  rpm_hold: Table
++  rpm_gain: Table
++  rpm_gain_down: float = 100
++  throttle_max: Table = THROTTLE_MAX
++  throttle_shut: Table = ([0.], [THROTTLE_MIN])  # custompilot: throttle at or below which the car only coasts
++
++
++# A car needs an entry here to enable openpilot longitudinal, one for each engine
++LONG_TUNE: dict[str, tuple[LongTune, ...]] = {
++  CAR.SUBARU_OUTBACK_PREGLOBAL_2018: (
++    # 2.5i. throttle_hold, throttle_gain, coast_accel, throttle_closed_decel and the throttle below 3 m/s
++    # were measured on a 2019 car.
++    # The rest is from a 2021 Forester, which has a similar 2.5L engine and CVT.
++    LongTune(
++      engine_fw=(b'\xc4"@0\x07',),
++      actuator_delay=0.6,
++      ki=([0., 2., 5., 35.], [0., 0.25, 0.25, 0.2]),  # none at a standstill, it would build up until the car moves
++      throttle_hold=([0., 8., 10., 12., 14., 16., 18., 20., 22., 24., 26., 28., 30., 32., 34., 36., 38.],
++                     [1818, 1876, 1958, 1980, 2030, 2030, 2110, 2180, 2245, 2245, 2310, 2374, 2492, 2608, 2751, 2812, 2825]),
++      throttle_gain=([1.5, 3., 5.5, 8., 11., 15.5, 21.5], [410, 440, 615, 600, 895, 1250, 1550]),
++      throttle_step=([1.5, 3., 5.5, 8., 11., 15.5], [0, 173, 222, 447, 300, 0]),
++      coast_accel=([0., 1., 3., 5., 7., 9., 12., 16., 20., 24., 28.],
++                   [0.22, 0.15, -0.17, -0.21, -0.31, -0.33, -0.34, -0.35, -0.33, -0.37, -0.39]),
++      throttle_closed_decel=([5., 8., 9., 12., 16., 20., 24., 28.], [0.15, 0.25, 0.33, 0.34, 0.35, 0.33, 0.37, 0.39]),
++      rpm_hold=([0., 8., 10., 12., 14., 16., 18., 20., 22., 24., 26., 28., 30., 32., 34., 36., 38.],
++                [600, 1066, 1095, 1116, 1152, 1169, 1193, 1264, 1334, 1456, 1611, 1677, 1788, 1982, 2156, 2326, 2452]),
++      rpm_gain=([3., 5.5, 8., 11., 15.5, 21.5], [210, 330, 450, 650, 1150, 1350]),
++    ),
++    # custompilot: a second 2.5i, which needs more throttle at speed than the one above. Fit to its
++    # own stock ACC, with the pitch openpilot sees (it reads about 0.45 deg nose down on this car). Only speeds
++    # above 13 m/s had enough data; below that, and for throttle_step and the brake, these are the values above.
++    LongTune(
++      engine_fw=(b'\xb5"@p\x07',),
++      actuator_delay=0.6,
++      ki=([0., 2., 5., 35.], [0., 0.25, 0.25, 0.2]),
++      throttle_hold=([0., 8., 10., 12., 14., 16., 18., 20., 22., 24., 26., 28., 30., 32., 34., 36., 38.],
++                     [1818, 1876, 2030, 2170, 2310, 2415, 2500, 2580, 2645, 2710, 2765, 2810, 2845, 2895, 2990, 3075, 3135]),
++      throttle_gain=([1.5, 3., 5.5, 8., 11., 15.5, 21.5, 32.], [410, 440, 615, 600, 895, 1290, 1620, 1940]),
++      throttle_step=([1.5, 3., 5.5, 8., 11., 15.5], [0, 173, 222, 447, 300, 0]),
++      coast_accel=([0., 1., 3., 5., 7., 9., 12., 16., 20., 24., 28.],
++                   [0.22, 0.15, -0.17, -0.21, -0.31, -0.33, -0.36, -0.44, -0.50, -0.52, -0.51]),
++      throttle_closed_decel=([5., 8., 9., 12., 16., 20., 24., 28.], [0.15, 0.25, 0.33, 0.36, 0.44, 0.50, 0.52, 0.51]),
++      rpm_hold=([0., 8., 10., 12., 14., 16., 18., 20., 22., 24., 26., 28., 30., 32., 34., 36., 38.],
++                [600, 1066, 1095, 1150, 1210, 1280, 1360, 1455, 1565, 1675, 1795, 1930, 2075, 2225, 2385, 2480, 2560]),
++      rpm_gain=([3., 5.5, 8., 11., 15.5, 21.5, 32.], [210, 330, 450, 490, 530, 655, 680]),
++      # asking for less than about 1818 slows this car no more, so the line to it is half as steep as the one to 808
++      throttle_shut=([12., 14.], [THROTTLE_MIN, THROTTLE_INACTIVE]),
++    ),
++  ),
++}
++
++
++def get_long_tune(candidate: str, car_fw: list[structs.CarParams.CarFw]) -> LongTune | None:
++  engines = [fw.fwVersion for fw in car_fw if fw.ecu == Ecu.engine]
++  for tune in LONG_TUNE.get(candidate, ()):
++    if any(fw in tune.engine_fw for fw in engines):
++      return tune
++  return None
++
++
++def interp(v: float, table: Table) -> float:
++  return float(np.interp(v, *table))
++
++
++def preglobal_aeb_event(CS) -> bool:
++  # matches subaru_stock_aeb in safety/modes/subaru_preglobal.h
++  cam = CS.es_brake_msg
++  precharge = cam["Cruise_Brake_Active"] and not CS.out.cruiseState.enabled
++  return bool(precharge or any(cam[s] for s in ("PCB_Braking", "PCB_Full", "PCB_Full_2", "PCB_Warning", "PCB_Warning_2")))
++
++
++class LongController:
++  def __init__(self, tune: LongTune):
++    self.tune = tune
++
++    # to be sent in the camera's messages
++    self.throttle = THROTTLE_INACTIVE
++    self.rpm = 0
++    self.brake = 0
++    self.brake_lamp = False
++
++    self.throttle_sent = THROTTLE_INACTIVE
++    self.brake_sent = 0
++
++    self.stock_aeb = False
++    self.pitch = FirstOrderFilter(0.0, 0.5, DT_CTRL)
++    self.lamp_accel = FirstOrderFilter(0.0, 0.15, DT_CTRL)
++    self.lamp_frames = 0
++    self.gas_tap_frames = 0
++    self.reset()
++
++  def reset(self):
++    self.accel = 0.0
++    self.decel_req = False
++    self.braking = False
++    self.crawl_brake = 0.0
++    self.rpm_last: float | None = None
++
++  def update(self, CC, CS, aeb_event: bool):
++    if len(CC.orientationNED) == 3:
++      self.pitch.update(CC.orientationNED[1])
++    self.update_stock_aeb(aeb_event, CS.es_brake_msg["Brake_Pressure"])
++
++    if CC.longActive:
++      self.update_actuators(CC.actuators.accel, CS.out.vEgo, CS.out.standstill)
++    else:
++      self.reset()
++      self.throttle, self.rpm, self.brake = THROTTLE_INACTIVE, 0, 0
++
++    self.update_brake_lamp(CS)
++    self.update_gas_tap(CC, CS)
++
++  def update_stock_aeb(self, aeb_event: bool, cam_brake: float):
++    # matches subaru_stock_aeb in safety/modes/subaru_preglobal.h
++    if self.stock_aeb:
++      self.stock_aeb = (aeb_event and (cam_brake > 0 or self.brake_sent == 0)) or cam_brake > self.brake_sent
++    else:
++      self.stock_aeb = aeb_event and cam_brake >= self.brake_sent
++
++  def update_actuators(self, accel_cmd: float, v_ego: float, standstill: bool):
++    tune = self.tune
++    launching = standstill and accel_cmd > 0.
++    rate_up = LAUNCH_RELEASE_RATE if launching and self.accel < 0. else ACCEL_RATE_LIMIT
++    self.accel = rate_limit(accel_cmd, self.accel, -ACCEL_RATE_LIMIT, rate_up)
++    self.decel_req = self.accel < (DECEL_REQ_OFF if self.decel_req and not launching else DECEL_REQ_ON)
++    grade_accel = math.sin(self.pitch.x) * ACCELERATION_DUE_TO_GRAVITY
++    accel = self.accel + float(np.clip(grade_accel, -GRADE_ACCEL_MAX, GRADE_ACCEL_MAX))
++
++    # throttle, from what holds this speed
++    hold = interp(v_ego, tune.throttle_hold)
++    shut = interp(v_ego, tune.throttle_shut)
++    if accel >= 0.:
++      step = interp(v_ego, tune.throttle_step) * min(accel / LAUNCH_STEP_FULL_ACCEL, 1.0)
++      throttle = hold + step + accel * interp(v_ego, tune.throttle_gain)
++    else:
++      # custompilot: down to where the throttle is shut, then on to the camera's own closed value over 0.1 m/s^2.
++      # With throttle_shut at THROTTLE_MIN this is a single line down to THROTTLE_MIN
++      closed_decel = interp(v_ego, tune.throttle_closed_decel)
++      throttle = hold + max(accel, -closed_decel) * (hold - shut) / closed_decel
++      throttle -= min(max(-accel - closed_decel, 0.0) / SHUT_SPAN, 1.0) * (shut - THROTTLE_MIN)
++    if self.decel_req:
++      throttle = THROTTLE_MIN + (throttle - THROTTLE_MIN) * interp(v_ego, DECEL_THROTTLE_KEEP)
++    throttle = int(round(throttle))
++
++    # CVT ratio, coupled to the throttle
++    rpm_hold = interp(v_ego, tune.rpm_hold)
++    rpm = rpm_hold + accel * (interp(v_ego, tune.rpm_gain) if accel >= 0. else tune.rpm_gain_down)
++    self.rpm_last = int(round(rate_limit(rpm, rpm_hold if self.rpm_last is None else self.rpm_last, -RPM_RATE_DOWN, RPM_RATE_UP)))
++
++    # brake, for what the closed throttle doesn't cover
++    throttle_closed = float(np.clip((hold - throttle) / max(hold - shut, 1.0), 0.0, 1.0))
++    brake_accel = min(0.0, accel - interp(v_ego, tune.coast_accel) * throttle_closed)
++    brake = int(round(np.interp(brake_accel, CarControllerParams.BRAKE_LOOKUP_BP, CarControllerParams.BRAKE_LOOKUP_V)))
++    if brake < (BRAKE_RELEASE if self.braking else BRAKE_ENGAGE):
++      brake = 0
++    self.braking = brake > 0
++
++    crawl_brake = interp(v_ego, CRAWL_BRAKE) if self.decel_req else 0.0
++    self.crawl_brake = rate_limit(crawl_brake, 0.0 if launching else self.crawl_brake, -CRAWL_BRAKE_RATE, CRAWL_BRAKE_RATE)
++    full_brake = np.interp(self.accel, [ACCEL_MIN, ACCEL_MIN + FULL_BRAKE_SPAN], [BRAKE_MAX, 0.0])
++    brake = max(brake, int(round(self.crawl_brake)), int(round(full_brake)))
++
++    # safety blocks frames over its limits instead of clipping them
++    self.throttle = int(round(np.clip(throttle, THROTTLE_MIN, min(interp(v_ego, tune.throttle_max), THROTTLE_MAX_ABS))))
++    self.rpm = int(np.clip(self.rpm_last, CarControllerParams.RPM_MIN, CarControllerParams.RPM_MAX))
++    self.brake = int(np.clip(brake, 0, BRAKE_MAX))
++
++    # no throttle while the brake is still releasing
++    if self.brake > 0:
++      self.throttle = min(self.throttle, THROTTLE_INACTIVE)
++    if self.stock_aeb:
++      self.throttle, self.rpm, self.rpm_last = THROTTLE_MIN, 0, None
++
++  def update_brake_lamp(self, CS):
++    self.lamp_accel.update(CS.out.aEgo)
++    self.lamp_frames = self.lamp_frames + 1 if self.brake >= LAMP_BRAKE_ON else 0
++    if self.brake_lamp:
++      slowing = CS.out.vEgo < LAMP_CRAWL_OFF or self.lamp_accel.x <= LAMP_ACCEL_OFF
++      self.brake_lamp = self.brake > LAMP_BRAKE_OFF and slowing
++    else:
++      slowing = CS.out.vEgo < LAMP_CRAWL_ON or self.lamp_accel.x <= LAMP_ACCEL_ON
++      self.brake_lamp = self.lamp_frames >= LAMP_FRAMES and slowing
++
++  def update_gas_tap(self, CC, CS):
++    # The camera holds the car at a standstill until the driver presses the gas, and faults if it drives off
++    # anyway. Tap the gas in its copy of Throttle once openpilot has released the brake and wants to go.
++    leaving_hold = CC.longActive and CS.out.standstill and CS.es_brake_msg["Cruise_Brake_Active"] and \
++                   self.brake_sent == 0 and self.throttle_sent > THROTTLE_INACTIVE
++    self.gas_tap_frames = min(self.gas_tap_frames + 1, GAS_TAP_MAX_FRAMES) if leaving_hold else 0
++
++  @property
++  def gas_tap(self) -> int:
++    return GAS_TAP_PEDAL if 0 < self.gas_tap_frames < GAS_TAP_MAX_FRAMES else 0
+diff --git a/opendbc_repo/opendbc/car/subaru/subarucan.py b/opendbc_repo/opendbc/car/subaru/subarucan.py
+index 8f824a58..b2bd462a 100644
+--- a/opendbc_repo/opendbc/car/subaru/subarucan.py
++++ b/opendbc_repo/opendbc/car/subaru/subarucan.py
+@@ -299,7 +299,7 @@ def create_preglobal_steering_control(packer, frame, apply_torque, steer_req):
+   return packer.make_can_msg("ES_LKAS", CanBus.main, values)
+ 
+ 
+-def create_preglobal_es_distance(packer, cruise_button, es_distance_msg):
++def create_preglobal_es_distance(packer, cruise_button, es_distance_msg, long=None, enabled=False):
+   values = {s: es_distance_msg[s] for s in [
+     "Cruise_Throttle",
+     "Signal1",
+@@ -321,11 +321,75 @@ def create_preglobal_es_distance(packer, cruise_button, es_distance_msg):
+   ]}
+ 
+   values["Cruise_Button"] = cruise_button
++
++  if long is not None:
++    values["Cruise_Throttle"] = long.throttle
++    # always 1 on stock, 2 was seen commanding full throttle
++    values["Signal1"] = 1
++    values["Cruise_Brake_Active"] = long.brake > 0
++    values["Cruise_Fault"] = 0
++    if enabled:
++      # bit 1 cancels cruise when the camera's ACC drops out at low speed, bit 0 is only set below 20 mph
++      values["Signal2"] = int(values["Signal2"]) & 1
++
+   values["Checksum"] = subaru_preglobal_checksum(packer, values, "ES_Distance")
+ 
+   return packer.make_can_msg("ES_Distance", CanBus.main, values)
+ 
+ 
++def create_preglobal_es_status(packer, es_status_msg, long_active, long):
++  values = {
++    "COUNTER": es_status_msg["COUNTER"],
++    "Cruise_Activated": long_active,
++    "Brake": long.brake > 0 if long_active else es_status_msg["Brake"],
++    "Cruise_RPM": long.rpm,
++  }
++  values["Checksum"] = subaru_preglobal_checksum(packer, values, "ES_Status", checksum_byte=4)
++
++  return packer.make_can_msg("ES_Status", CanBus.main, values)
++
++
++def create_preglobal_es_brake(packer, es_brake_msg, long_active, long):
++  values = {
++    "SET_1": es_brake_msg["SET_1"],
++    "COUNTER": es_brake_msg["COUNTER"],
++    "Cruise_Activated": long_active,
++    "Brake_Pressure": long.brake,
++    "Cruise_Brake_Active": long.brake > 0,
++    "Cruise_Brake_Lights": long.brake_lamp,
++    # the camera faults if the car doesn't acknowledge its collision warning
++    "PCB_Warning": es_brake_msg["PCB_Warning"],
++    "PCB_Warning_2": es_brake_msg["PCB_Warning_2"],
++  }
++  values["Checksum"] = subaru_preglobal_checksum(packer, values, "ES_Brake")
++
++  return packer.make_can_msg("ES_Brake", CanBus.main, values)
++
++
++def preglobal_odd_parity(dat, parity_bit):
++  # the car's own messages have odd parity over the whole frame
++  dat = bytearray(dat)
++  if int.from_bytes(dat, "little").bit_count() % 2 == 0:
++    dat[parity_bit // 8] ^= 1 << (parity_bit % 8)
++  return bytes(dat)
++
++
++def create_preglobal_brake_type(packer, brake_type_msg, es_brake_msg):
++  values = dict(brake_type_msg)
++  values["Brake_Cruise_On"] = es_brake_msg["Cruise_Brake_Active"]
++  values["Brake_Light"] = bool(values["Brake_Light"] or es_brake_msg["Cruise_Brake_Lights"])
++
++  addr, dat, bus = packer.make_can_msg("Brake_Type", CanBus.camera, values)
++  return addr, preglobal_odd_parity(dat, 7), bus
++
++
++def create_preglobal_throttle(packer, throttle_msg, gas_tap):
++  addr, dat, bus = packer.make_can_msg("Throttle", CanBus.camera, throttle_msg)
++  dat = bytearray(dat)
++  dat[0] = dat[0] or gas_tap
++  return addr, preglobal_odd_parity(dat, 63), bus
++
++
+ def subaru_checksum(address: int, sig, d: bytearray) -> int:
+   s = 0
+   addr = address
+diff --git a/opendbc_repo/opendbc/car/subaru/tests/test_subaru.py b/opendbc_repo/opendbc/car/subaru/tests/test_subaru.py
+index 39948664..e72d7a9d 100644
+--- a/opendbc_repo/opendbc/car/subaru/tests/test_subaru.py
++++ b/opendbc_repo/opendbc/car/subaru/tests/test_subaru.py
+@@ -1,6 +1,22 @@
+ import unittest
++from dataclasses import replace
++from types import SimpleNamespace
++from unittest.mock import patch
+ 
++import numpy as np
++
++from opendbc.can import CANPacker, CANParser
++from opendbc.car import Bus, gen_empty_fingerprint, structs
++from opendbc.car.can_definitions import CanData
++from opendbc.car.car_helpers import interfaces
++from opendbc.car.subaru import subarucan
+ from opendbc.car.subaru.fingerprints import FW_VERSIONS
++from opendbc.car.common.conversions import Conversions as CV
++from opendbc.car.subaru.longitudinal import LONG_TUNE, THROTTLE_INACTIVE, THROTTLE_MAX_ABS, THROTTLE_MIN, interp
++from opendbc.car.subaru.values import CAR, DBC, SubaruSafetyFlags
++from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP
++
++Ecu = structs.CarParams.Ecu
+ 
+ 
+ class TestSubaruFingerprint(unittest.TestCase):
+@@ -10,3 +26,237 @@ class TestSubaruFingerprint(unittest.TestCase):
+         fw_size = len(fws[0])
+         for fw in fws:
+           assert len(fw) == fw_size, f"{platform} {ecu}: {len(fw)} {fw_size}"
++
++
++class TestSubaruLongTune(unittest.TestCase):
++  @staticmethod
++  def _params(car, engine_fw):
++    fw = [structs.CarParams.CarFw(ecu=Ecu.engine, fwVersion=engine_fw)]
++    return interfaces[car].get_params(car, gen_empty_fingerprint(), fw, alpha_long=True, is_release=False, docs=False)
++
++  def test_only_measured_engines(self):
++    for car in FW_VERSIONS:
++      for engine_fw in FW_VERSIONS[car].get((Ecu.engine, 0x7e0, None), []) + [b'\xc4\xa3@@\x07']:  # Outback 3.6R
++        CP = self._params(car, engine_fw)
++        expected = any(engine_fw in tune.engine_fw for tune in LONG_TUNE.get(car, ()))
++        self.assertEqual(expected, CP.alphaLongitudinalAvailable, (car, engine_fw))
++        self.assertEqual(expected, CP.openpilotLongitudinalControl)
++        self.assertEqual(expected, bool(CP.safetyConfigs[0].safetyParam & SubaruSafetyFlags.LONG))
++
++  def test_each_engine_gets_its_tune(self):
++    # a made up second engine, so this is covered while every car has only one
++    for car, tunes in LONG_TUNE.items():
++      other = replace(tunes[0], engine_fw=(b"other",), actuator_delay=1.)
++      with patch.dict(LONG_TUNE, {car: (*tunes, other)}):
++        engine_fw = [(fw, tune) for tune in LONG_TUNE[car] for fw in tune.engine_fw]
++        self.assertEqual(len(engine_fw), len({fw for fw, _ in engine_fw}), car)
++        for fw, tune in engine_fw:
++          CP = self._params(car, fw)
++          self.assertAlmostEqual(tune.actuator_delay, CP.longitudinalActuatorDelay, places=5)
++          self.assertIs(tune, interfaces[car](CP, structs.CarParamsSP()).CC.long.tune)
++
++  def test_tables(self):
++    for car, tune in ((car, tune) for car, tunes in LONG_TUNE.items() for tune in tunes):
++      for name, (bp, v) in ((n, t) for n, t in vars(tune).items() if n not in ("engine_fw", "actuator_delay", "rpm_gain_down")):
++        self.assertEqual(len(bp), len(v), (car, name))
++        self.assertEqual(bp, sorted(set(bp)), (car, name))
++      self.assertEqual(tune.throttle_hold[1], sorted(tune.throttle_hold[1]), car)
++      self.assertGreater(min(tune.throttle_closed_decel[1]), 0, car)
++
++  def test_acceleration_at_safety_limit(self):
++    # what the car would do on a flat road at the most throttle safety allows
++    for car, tune in ((car, tune) for car, tunes in LONG_TUNE.items() for tune in tunes):
++      for v in np.arange(0., 40., 0.5):
++        max_throttle = min(interp(v + 1., tune.throttle_max), THROTTLE_MAX_ABS)
++        accel = (max_throttle - interp(v, tune.throttle_hold) - interp(v, tune.throttle_step)) / interp(v, tune.throttle_gain)
++        self.assertLess(accel, 2.0, (car, v))
++
++
++class TestSubaruPreglobalLong(unittest.TestCase):
++  CAR = CAR.SUBARU_OUTBACK_PREGLOBAL_2018
++
++  def setUp(self):
++    self.packer = CANPacker(DBC[self.CAR][Bus.pt])
++    self.tune = LONG_TUNE[self.CAR][0]
++    CP = TestSubaruLongTune._params(self.CAR, self.tune.engine_fw[0])
++    CP_SP = interfaces[self.CAR].get_params_sp(CP, self.CAR, gen_empty_fingerprint(), [], alpha_long=True, is_release_sp=False, docs=False)
++    CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO  # must do nothing with openpilot longitudinal
++    self.CI = interfaces[self.CAR](CP, CP_SP)
++    self.now = 0
++    self._camera()
++    self._camera()
++
++  def _msg(self, name, bus, values):
++    return CanData(*self.packer.make_can_msg(name, bus, values))
++
++  def _update(self, msgs):
++    self.now += 10_000_000
++    self.CI.update([(self.now, msgs)])
++
++  def _camera(self, cruise=1, distance=None, **es_brake):
++    self._update([self._msg("CruiseControl", 0, {"Cruise_On": 1, "Cruise_Activated": cruise}),
++                  self._msg("ES_Brake", 2, es_brake), self._msg("ES_Distance", 2, distance or {}), self._msg("ES_Status", 2, {})])
++
++  def _control(self, accel, v_ego, frames=5, active=True, pitch=0.):
++    """Returns the last of each message sent"""
++    self.CI.CS.out.vEgo, self.CI.CS.out.standstill, self.CI.CS.out.aEgo = v_ego, v_ego == 0., accel
++    CC = structs.CarControl(enabled=active, longActive=active, orientationNED=[0., pitch, 0.],
++                            actuators=structs.CarControl.Actuators(accel=accel)).as_reader()
++    parser = CANParser(DBC[self.CAR][Bus.pt], [("ES_Brake", 20), ("ES_Distance", 20), ("ES_Status", 20)], 0)
++    for _ in range(frames):
++      _, can_sends = self.CI.apply(CC, structs.CarControlSP(), self.now)
++      self.assertNotIn(0xD1, [msg[0] for msg in can_sends])
++      parser.update([(self.now, [CanData(*msg) for msg in can_sends])])
++      throttle, brake = parser.vl["ES_Distance"]["Cruise_Throttle"], parser.vl["ES_Brake"]["Brake_Pressure"]
++      self.assertFalse(brake > 0 and throttle > THROTTLE_INACTIVE, (throttle, brake))
++    return parser.vl
++
++  def test_inactive(self):
++    vl = self._control(1., 10., active=False)
++    self.assertEqual((THROTTLE_INACTIVE, 0, 0), (vl["ES_Distance"]["Cruise_Throttle"], vl["ES_Status"]["Cruise_RPM"], vl["ES_Brake"]["Brake_Pressure"]))
++
++  def test_throttle(self):
++    for v_ego in (5., 10., 20., 30.):
++      hold = interp(v_ego, self.tune.throttle_hold)
++      vl = self._control(0., v_ego, 200)
++      self.assertAlmostEqual(hold, vl["ES_Distance"]["Cruise_Throttle"], delta=1)
++      vl = self._control(0.5, v_ego, 200)
++      expected = hold + interp(v_ego, self.tune.throttle_step) + 0.5 * interp(v_ego, self.tune.throttle_gain)
++      self.assertAlmostEqual(expected, vl["ES_Distance"]["Cruise_Throttle"], delta=1)
++      vl = self._control(-1.5, v_ego, 200)
++      self.assertEqual(THROTTLE_MIN, vl["ES_Distance"]["Cruise_Throttle"])
++      self.assertGreater(vl["ES_Brake"]["Brake_Pressure"], 0)
++    # more throttle to hold speed uphill
++    self.assertGreater(self._control(0., 20., 400, pitch=0.05)["ES_Distance"]["Cruise_Throttle"], interp(20., self.tune.throttle_hold))
++
++  def test_hold_low_speed(self):
++    # as in slow traffic. Small requests, up and down, must not switch the throttle.
++    for v_ego in (4.5 * CV.MPH_TO_MS, 5. * CV.MPH_TO_MS, 6.5 * CV.MPH_TO_MS):
++      self._control(-0.1, v_ego, 200)
++      accels = np.concatenate([np.arange(-0.1, 0.5, 0.01), np.arange(0.5, -0.1, -0.01)]).tolist()
++      throttles = [self._control(accel, v_ego, 5)["ES_Distance"]["Cruise_Throttle"] for accel in accels]
++      self.assertLess(np.abs(np.diff(throttles)).max(), 80, v_ego)
++
++  def test_closed_throttle_near_a_stop(self):
++    self.assertEqual(THROTTLE_MIN, self._control(-0.1, 1., 200)["ES_Distance"]["Cruise_Throttle"])
++    self.assertEqual(THROTTLE_MIN, self._control(0.2, 1., 200)["ES_Distance"]["Cruise_Throttle"])
++
++  def test_pull_away(self):
++    # throttle for 1 m/s^2 on a flat road, from 22 pull-aways of a 2019 Outback. They differ by
++    # about 0.2 m/s^2, or 100 of throttle.
++    for v_ego, throttle in ((1., 2190), (1.5, 2208), (2.15, 2246), (2.85, 2430)):
++      self.assertAlmostEqual(throttle, self._control(1., v_ego, 200)["ES_Distance"]["Cruise_Throttle"], delta=100)
++
++  def test_standstill_release(self):
++    # the stock camera takes its standstill hold off in 0.15 s
++    self.assertGreater(self._control(-2., 0., 200)["ES_Brake"]["Brake_Pressure"], 300)
++    self.assertGreater(self._control(0., 0., 200)["ES_Brake"]["Brake_Pressure"], 100)
++    self._control(-2., 0., 200)
++    self.assertEqual(0, self._control(1.5, 0., 20)["ES_Brake"]["Brake_Pressure"])
++    self.assertGreater(self._control(1.5, 0., 5)["ES_Distance"]["Cruise_Throttle"], THROTTLE_INACTIVE)
++    # still gradual while the car is rolling
++    self._control(-2., 0.5, 200)
++    self.assertGreater(self._control(1.5, 0.5, 50)["ES_Brake"]["Brake_Pressure"], 0)
++
++  def test_no_windup_at_standstill(self):
++    # the request would keep growing until the car moves
++    self.assertEqual(0., interp(0., self.tune.ki))
++
++  def test_stop_and_go(self):
++    # the brake finishes the stop, and is off before the throttle opens
++    self.assertGreater(self._control(-0.5, 0.5, 200)["ES_Brake"]["Brake_Pressure"], 100)
++    self._control(1., 0., 5)
++    self.assertGreater(self._control(1., 0.5, 200)["ES_Distance"]["Cruise_Throttle"], THROTTLE_INACTIVE)
++
++  def test_full_brake(self):
++    self.assertEqual(600, self._control(-3.5, 20., 200)["ES_Brake"]["Brake_Pressure"])
++
++  def test_camera_faults_and_cancels(self):
++    for camera_bits in range(8):
++      self._camera(distance={"Signal1": 2, "Signal2": camera_bits, "Cruise_Fault": 1})
++      msg = self._control(0., 5.)["ES_Distance"]
++      self.assertEqual((1, camera_bits & 1, 0), (msg["Signal1"], msg["Signal2"], msg["Cruise_Fault"]))
++
++  def test_stock_aeb(self):
++    self._control(1., 10., 100)
++    # logged from a 2019 Outback: pre-charge, warning, braking, full braking
++    for dat, cruise, fcw, aeb in (("1400c000000007db", 0, False, False), ("1400c108000000dd", 1, True, False),
++                                  ("ef03990800000497", 1, True, True), ("57049d0a00000002", 1, True, True),
++                                  ("000004020000040a", 0, False, False)):
++      self._camera()
++      self.assertGreater(self._control(1., 10., 10)["ES_Distance"]["Cruise_Throttle"], THROTTLE_INACTIVE)
++      self._camera(cruise)
++      self._update([CanData(0x160, bytes.fromhex(dat), 2)])
++      self.assertEqual((fcw, aeb), (self.CI.CS.out.stockFcw, self.CI.CS.out.stockAeb))
++      self.assertEqual(THROTTLE_MIN, self._control(1., 10.)["ES_Distance"]["Cruise_Throttle"])
++    # the warning alone closes the throttle too, but openpilot can still brake
++    self._camera(PCB_Warning=1, PCB_Warning_2=1)
++    self.assertEqual(THROTTLE_MIN, self._control(1., 10., 10)["ES_Distance"]["Cruise_Throttle"])
++    brake = self._control(-2., 10., 200)["ES_Brake"]
++    self.assertGreater(brake["Brake_Pressure"], 100)
++    self.assertFalse(self.CI.CC.long.stock_aeb)
++    # and then carries the warning, never the braking stage
++    self.assertEqual((1, 1), (brake["PCB_Warning"], brake["PCB_Warning_2"]))
++    self._camera(PCB_Braking=1, PCB_Full=1, PCB_Full_2=1)
++    brake = self._control(-2., 10., 10)["ES_Brake"]
++    self.assertEqual(0, sum(brake[s] for s in brake if s.startswith("PCB")))
++    # not for its ACC braking
++    self._camera()
++    self._control(1., 10., 200)
++    self._camera(Brake_Pressure=600, Cruise_Brake_Active=1)
++    self.assertGreater(self._control(1., 10., 10)["ES_Distance"]["Cruise_Throttle"], THROTTLE_INACTIVE)
++
++  def test_messages_match_stock(self):
++    # frames from a 2019 Outback, rebuilt from their parsed values
++    parser = CANParser(DBC[self.CAR][Bus.pt], [("ES_Brake", 20), ("ES_Distance", 20), ("ES_Status", 20), ("Brake_Type", 50), ("Throttle", 100)], 2)
++
++    def parse(name, addr, dat):
++      parser.update([(0, [CanData(addr, bytes.fromhex(dat), 2)])])
++      return dict(parser.vl[name])
++
++    for dat in ("0000000000000404", "0500c000000003c8", "fa01d000000002cd"):
++      v = parse("ES_Brake", 0x160, dat)
++      long = SimpleNamespace(brake=v["Brake_Pressure"], brake_lamp=v["Cruise_Brake_Lights"])
++      self.assertEqual(dat, subarucan.create_preglobal_es_brake(self.packer, v, v["Cruise_Activated"], long)[1].hex())
++    for dat in ("1a2780ff000000c0", "d73081ff003000b7", "2823e39b00400009"):
++      v = parse("ES_Distance", 0x161, dat)
++      long = SimpleNamespace(throttle=v["Cruise_Throttle"], brake=v["Cruise_Brake_Active"])
++      self.assertEqual(dat, subarucan.create_preglobal_es_distance(self.packer, v["Cruise_Button"], v, long)[1].hex())
++    for dat in ("0000000004000400", "00037f0489000300", "0002de05e7000200"):
++      v = parse("ES_Status", 0x162, dat)
++      long = SimpleNamespace(rpm=v["Cruise_RPM"], brake=v["Brake"])
++      self.assertEqual(dat, subarucan.create_preglobal_es_status(self.packer, v, v["Cruise_Activated"], long)[1].hex())
++    for dat in ("0005c00f4023df", "8005c00f142788", "8005e00f6427b7", "0005e00f006773"):
++      v = parse("Brake_Type", 0xD3, dat)
++      camera = {"Cruise_Brake_Active": v["Brake_Cruise_On"], "Cruise_Brake_Lights": 0}
++      self.assertEqual(dat, subarucan.create_preglobal_brake_type(self.packer, v, camera)[1].hex())
++    for dat in ("0041f003100b16a0", "1344f503100b17a0", "2148fd0310211720"):
++      v = parse("Throttle", 0x140, dat)
++      self.assertEqual(dat, subarucan.create_preglobal_throttle(self.packer, v, 0)[1].hex())
++      # the driver's own pedal always wins over the gas tap
++      self.assertEqual(int(dat[:2], 16) or 5, subarucan.create_preglobal_throttle(self.packer, v, 5)[1][0])
++
++  def test_relay_to_camera(self):
++    # every message once and in order, whatever the timing, carrying the camera's own brake request
++    self._control(0., 0., 5)
++    self._camera(Cruise_Brake_Active=1, Cruise_Brake_Lights=1)
++    sent: dict[int, list[bytes]] = {0xD3: [], 0x140: []}
++    CC = structs.CarControl(enabled=True, longActive=True, actuators=structs.CarControl.Actuators(accel=1.)).as_reader()
++    counter = 0
++    for frame in range(100):
++      msgs = []
++      for _ in range((1, 0, 2, 1)[frame % 4]):
++        counter += 1
++        msgs += [self._msg("Brake_Type", 0, {"COUNTER": counter % 256}), self._msg("Throttle", 0, {"COUNTER": counter % 16})]
++      self._update(msgs)
++      self.CI.CS.out.standstill = True
++      for _ in range(2):
++        for addr, dat, bus in self.CI.apply(CC, structs.CarControlSP(), self.now)[1]:
++          if bus == 2:
++            sent[addr].append(dat)
++    self.assertEqual([i % 256 for i in range(1, counter + 1)], [dat[6] for dat in sent[0xD3]])
++    self.assertEqual([i % 16 for i in range(1, counter + 1)], [dat[1] & 0xF for dat in sent[0x140]])
++    self.assertTrue(all(dat[5] & 0x04 and dat[2] & 0x20 for dat in sent[0xD3]))
++    self.assertTrue(all(int.from_bytes(dat, "little").bit_count() % 2 for dat in sent[0xD3] + sent[0x140]))
++    # at the camera's standstill hold, tap the gas so it lets go
++    self.assertEqual({0, 5}, {dat[0] for dat in sent[0x140]})
+diff --git a/opendbc_repo/opendbc/dbc/generator/subaru/_subaru_preglobal_2015.dbc b/opendbc_repo/opendbc/dbc/generator/subaru/_subaru_preglobal_2015.dbc
+index cbeff809..b12d378c 100644
+--- a/opendbc_repo/opendbc/dbc/generator/subaru/_subaru_preglobal_2015.dbc
++++ b/opendbc_repo/opendbc/dbc/generator/subaru/_subaru_preglobal_2015.dbc
+@@ -57,11 +57,19 @@ BO_ 210 Brake_2: 8 XXX
+  SG_ Right_Brake : 48|8@1+ (1,0) [0|255] "" XXX
+  SG_ Left_Brake : 56|8@1+ (1,0) [0|255] "" XXX
+ 
+-BO_ 211 Brake_Type: 8 XXX
++BO_ 211 Brake_Type: 7 XXX
++ SG_ Signal1 : 0|8@1+ (1,0) [0|255] "" XXX
++ SG_ Signal2 : 8|8@1+ (1,0) [0|255] "" XXX
++ SG_ Signal3 : 16|5@1+ (1,0) [0|31] "" XXX
+  SG_ Brake_Light : 21|1@1+ (1,0) [0|1] "" XXX
++ SG_ Signal4 : 22|2@1+ (1,0) [0|3] "" XXX
++ SG_ Signal5 : 24|8@1+ (1,0) [0|255] "" XXX
+  SG_ Speed_Counter : 32|8@1+ (1,0) [0|255] "" XXX
++ SG_ Signal6 : 40|2@1+ (1,0) [0|3] "" XXX
+  SG_ Brake_Cruise_On : 42|1@1+ (1,0) [0|1] "" XXX
++ SG_ Signal7 : 43|3@1+ (1,0) [0|7] "" XXX
+  SG_ Brake_Pedal_On : 46|1@1+ (1,0) [0|1] "" XXX
++ SG_ Signal8 : 47|1@1+ (1,0) [0|1] "" XXX
+  SG_ COUNTER : 48|8@1+ (1,0) [0|255] "" XXX
+ 
+ BO_ 212 Wheel_Speeds: 8 XXX
+@@ -124,17 +132,22 @@ BO_ 338 Stalk: 8 XXX
+ 
+ BO_ 352 ES_Brake: 8 XXX
+  SG_ Brake_Pressure : 0|16@1+ (1,0) [0|255] "" XXX
++ SG_ PCB_Warning : 16|1@1+ (1,0) [0|1] "" XXX
++ SG_ PCB_Full : 18|1@1+ (1,0) [0|1] "" XXX
++ SG_ PCB_Braking : 19|1@1+ (1,0) [0|1] "" XXX
+  SG_ Cruise_Brake_Lights : 20|1@1+ (1,0) [0|1] "" XXX
+  SG_ Cruise_Fault : 21|1@1+ (1,0) [0|1] "" XXX
+  SG_ Cruise_Brake_Active : 22|1@1+ (1,0) [0|1] "" XXX
+  SG_ Cruise_Activated : 23|1@1+ (1,0) [0|1] "" XXX
++ SG_ PCB_Full_2 : 25|1@1+ (1,0) [0|1] "" XXX
++ SG_ PCB_Warning_2 : 27|1@1+ (1,0) [0|1] "" XXX
+  SG_ SET_1 : 45|1@0+ (1,0) [0|1] "" XXX
+  SG_ COUNTER : 48|3@1+ (1,0) [0|7] "" XXX
+  SG_ Checksum : 56|8@1+ (1,0) [0|255] "" XXX
+ 
+ BO_ 353 ES_Distance: 8 XXX
+- SG_ Cruise_Throttle : 0|12@1+ (1,0) [0|4095] "" XXX
+- SG_ Signal1 : 12|4@1+ (1,0) [0|15] "" XXX
++ SG_ Cruise_Throttle : 0|13@1+ (1,0) [0|8191] "" XXX
++ SG_ Signal1 : 13|3@1+ (1,0) [0|7] "" XXX
+  SG_ Car_Follow : 16|1@1+ (1,0) [0|1] "" XXX
+  SG_ Signal2 : 17|3@1+ (1,0) [0|7] "" XXX
+  SG_ Cruise_Brake_Active : 20|1@1+ (1,0) [0|1] "" XXX
+diff --git a/opendbc_repo/opendbc/safety/declarations.h b/opendbc_repo/opendbc/safety/declarations.h
+index 498193c5..bf325bef 100644
+--- a/opendbc_repo/opendbc/safety/declarations.h
++++ b/opendbc_repo/opendbc/safety/declarations.h
+@@ -78,6 +78,8 @@
+ // used to represent floating point vehicle speed in a sample_t
+ #define VEHICLE_SPEED_FACTOR 1000.0f
+ #define MAX_RT_INTERVAL 250000U
++// Subaru: driver pedal frames kept to check openpilot's copies against
++#define SUBARU_PEDAL_HISTORY_LEN 10U
+ 
+ // Conversions
+ #define KPH_TO_MS (1.0f / 3.6f)
+@@ -356,6 +358,16 @@ typedef struct {
+   // sunnypilot
+   int gas_interceptor_prev;
+ 
++  // Subaru openpilot longitudinal, see modes/subaru_preglobal.h
++  uint8_t subaru_throttle_pedal[SUBARU_PEDAL_HISTORY_LEN];
++  uint8_t subaru_throttle_pedal_idx;
++  bool subaru_brake_pedal[SUBARU_PEDAL_HISTORY_LEN];
++  uint8_t subaru_brake_pedal_idx;
++  bool subaru_stock_aeb;
++  int subaru_brake;
++  uint32_t subaru_pcb_warning;
++  uint32_t subaru_pcb_warning_prev;
++
+   // MADS, see sunnypilot/mads.h
+   ButtonState mads_button_press;
+   MADSState m_mads_state;
+@@ -427,6 +439,7 @@ typedef struct {
+   bool hyundai_ccnc;
+ 
+   bool subaru_stop_and_go;
++  bool subaru_longitudinal;
+ 
+   bool tesla_fsd_14;
+   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
+diff --git a/opendbc_repo/opendbc/safety/longitudinal.h b/opendbc_repo/opendbc/safety/longitudinal.h
+index b192a9f6..37e2e3a2 100644
+--- a/opendbc_repo/opendbc/safety/longitudinal.h
++++ b/opendbc_repo/opendbc/safety/longitudinal.h
+@@ -18,6 +18,12 @@ static bool longitudinal_speed_checks(int desired_speed, const LongitudinalLimit
+   return !get_longitudinal_allowed() && (desired_speed != limits.inactive_speed);
+ }
+ 
++static bool longitudinal_transmission_rpm_checks(int desired_transmission_rpm, const LongitudinalLimits limits) {
++  bool transmission_rpm_valid = get_longitudinal_allowed() && !safety_max_limit_check(desired_transmission_rpm, limits.max_transmission_rpm, limits.min_transmission_rpm);
++  bool transmission_rpm_inactive = desired_transmission_rpm == limits.inactive_transmission_rpm;
++  return !(transmission_rpm_valid || transmission_rpm_inactive);
++}
++
+ static bool longitudinal_gas_checks(int desired_gas, const LongitudinalLimits limits) {
+   bool gas_valid = get_longitudinal_allowed() && !safety_max_limit_check(desired_gas, limits.max_gas, limits.min_gas);
+   bool gas_inactive = desired_gas == limits.inactive_gas;
+diff --git a/opendbc_repo/opendbc/safety/modes/subaru_preglobal.h b/opendbc_repo/opendbc/safety/modes/subaru_preglobal.h
+index 87775f93..ad9aa7cf 100644
+--- a/opendbc_repo/opendbc/safety/modes/subaru_preglobal.h
++++ b/opendbc_repo/opendbc/safety/modes/subaru_preglobal.h
+@@ -5,15 +5,20 @@
+ #include "opendbc/safety/modes/subaru_common.h"
+ 
+ // Preglobal platform
++// 0x160 is ES_Brake
+ // 0x161 is ES_CruiseThrottle
++// 0x162 is ES_Status
+ // 0x164 is ES_LKAS
+ 
+ #define MSG_SUBARU_PG_CruiseControl         0x144U
+ #define MSG_SUBARU_PG_Throttle              0x140U
+ #define MSG_SUBARU_PG_Wheel_Speeds          0xD4U
+ #define MSG_SUBARU_PG_Brake_Pedal           0xD1U
++#define MSG_SUBARU_PG_Brake_Type            0xD3U
+ #define MSG_SUBARU_PG_ES_LKAS               0x164U
++#define MSG_SUBARU_PG_ES_Brake              0x160U
+ #define MSG_SUBARU_PG_ES_Distance           0x161U
++#define MSG_SUBARU_PG_ES_Status             0x162U
+ #define MSG_SUBARU_PG_Steering_Torque       0x371U
+ 
+ #define SUBARU_PG_MAIN_BUS 0U
+@@ -27,6 +32,67 @@
+   {MSG_SUBARU_PG_Throttle,    SUBARU_PG_CAM_BUS,  8, .check_relay = false}, \
+   {MSG_SUBARU_PG_Brake_Pedal, SUBARU_PG_CAM_BUS,  4, .check_relay = false}, \
+ 
++// The camera's longitudinal messages. The forward hook blocks the camera's own, except during its AEB.
++// Brake_Type and Throttle are copies of the car's messages, sent to the camera.
++#define SUBARU_PG_LONG_TX_MSGS \
++  {MSG_SUBARU_PG_ES_LKAS,     SUBARU_PG_MAIN_BUS, 8, .check_relay = true}, \
++  {MSG_SUBARU_PG_ES_Distance, SUBARU_PG_MAIN_BUS, 8, .check_relay = true, .disable_static_blocking = true}, \
++  {MSG_SUBARU_PG_ES_Brake,    SUBARU_PG_MAIN_BUS, 8, .check_relay = true, .disable_static_blocking = true}, \
++  {MSG_SUBARU_PG_ES_Status,   SUBARU_PG_MAIN_BUS, 8, .check_relay = true, .disable_static_blocking = true}, \
++  {MSG_SUBARU_PG_Brake_Type,  SUBARU_PG_CAM_BUS,  7, .check_relay = true}, \
++  {MSG_SUBARU_PG_Throttle,    SUBARU_PG_CAM_BUS,  8, .check_relay = true}, \
++
++// TODO: do checksum and counter checks after adding the signals to the outback dbc file
++#define SUBARU_PG_COMMON_RX_CHECKS \
++  {.msg = {{MSG_SUBARU_PG_Throttle,       SUBARU_PG_MAIN_BUS, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
++  {.msg = {{MSG_SUBARU_PG_Steering_Torque, SUBARU_PG_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
++  {.msg = {{MSG_SUBARU_PG_CruiseControl,   SUBARU_PG_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
++  {.msg = {{MSG_SUBARU_PG_Wheel_Speeds,    SUBARU_PG_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
++  {.msg = {{MSG_SUBARU_PG_Brake_Pedal,     SUBARU_PG_MAIN_BUS, 4, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
++
++static bool subaru_pg_seen_throttle_pedal(uint8_t pedal) {
++  bool seen = false;
++  for (uint8_t i = 0U; i < SUBARU_PEDAL_HISTORY_LEN; i++) {
++    seen |= safety.subaru_throttle_pedal[i] == pedal;
++  }
++  return seen;
++}
++
++static bool subaru_pg_seen_brake_pedal(bool pressed) {
++  bool seen = false;
++  for (uint8_t i = 0U; i < SUBARU_PEDAL_HISTORY_LEN; i++) {
++    seen |= safety.subaru_brake_pedal[i] == pressed;
++  }
++  return seen;
++}
++
++static uint32_t subaru_pg_pcb_warning(const CANPacket_t *msg) {
++  const uint32_t SUBARU_PG_PCB_WARNING_BITS = 0x08010000U;  // bits 16 and 27 of ES_Brake
++  return GET_BYTES_LE(msg, 0, 4) & SUBARU_PG_PCB_WARNING_BITS;
++}
++
++static LongitudinalLimits subaru_pg_long_limits(void) {
++  // Holding speed takes more throttle the faster the car goes, so a flat limit is too loose at low speed.
++  // This keeps every car with a longitudinal tune under 2 m/s^2; check it before adding one.
++  const struct lookup_t SUBARU_PG_MAX_GAS_LOOKUP = {
++    {2.0f, 5.0f, 29.0f},           // m/s
++    {2550.0f, 2916.0f, 4250.0f},
++  };
++  // 1 m/s fudge, so a frame openpilot already clipped isn't refused on an older speed sample
++  const float fudged_speed = vehicle_speed_ms(safety.vehicle_speed.max) + 1.0f;
++
++  const LongitudinalLimits limits = {
++    .min_gas = 808,       // appears to be engine braking
++    .max_gas = safety_min_int((int)safety_interpolate(SUBARU_PG_MAX_GAS_LOOKUP, fudged_speed), 4100),
++    .inactive_gas = 1818, // this is zero acceleration
++    .max_brake = 600,     // approx -3.5 m/s^2
++
++    .min_transmission_rpm = 0,
++    .max_transmission_rpm = 3600,
++  };
++  return limits;
++}
++
+ static void subaru_preglobal_rx_hook(const CANPacket_t *msg) {
+   if (msg_matches(msg, MSG_SUBARU_PG_Steering_Torque, SUBARU_PG_MAIN_BUS)) {
+     int torque_driver_new = to_signed(GET_BYTES_LE(msg, 3, 2) >> 5, 11);
+@@ -44,13 +110,45 @@ static void subaru_preglobal_rx_hook(const CANPacket_t *msg) {
+   // update vehicle moving with any non-zero wheel speed
+   if (msg_matches(msg, MSG_SUBARU_PG_Wheel_Speeds, SUBARU_PG_MAIN_BUS)) {
+     safety.vehicle_moving = (GET_BYTES_LE(msg, 0, 4) | GET_BYTES_LE(msg, 4, 4)) != 0U;
++
++    uint32_t speed = GET_BYTES_LE(msg, 0, 2) + GET_BYTES_LE(msg, 2, 2) + GET_BYTES_LE(msg, 4, 2) + GET_BYTES_LE(msg, 6, 2);
++    UPDATE_VEHICLE_SPEED((float)speed / 4.0f * 0.0592f * KPH_TO_MS);
+   }
+ 
+   if (msg_matches(msg, MSG_SUBARU_PG_Brake_Pedal, SUBARU_PG_MAIN_BUS)) {
+     safety.brake_pressed = ((GET_BYTES_LE(msg, 0, 4) >> 16) & 0xFFU) > 0U;
+   }
+ 
++  if (msg_matches(msg, MSG_SUBARU_PG_Brake_Type, SUBARU_PG_MAIN_BUS)) {
++    safety.subaru_brake_pedal[safety.subaru_brake_pedal_idx] = GET_BIT(msg, 46U);
++    safety.subaru_brake_pedal_idx = (safety.subaru_brake_pedal_idx + 1U) % SUBARU_PEDAL_HISTORY_LEN;
++  }
++
++  // Stock AEB. Bits 16 and 27 are the warning, bit 19 the braking stage. Bit 22 (Cruise_Brake_Active) with
++  // cruise off is the pre-charge that leads them; normal ACC braking sets only that one, with cruise on.
++  // The camera takes the brake when it asks for at least as much as openpilot, and keeps it while its event
++  // still asks for pressure or it asks for more than openpilot. The warning can come without any pressure and
++  // outlast the braking. The car has to keep seeing it, or it stops acknowledging it in Brake_Type and the
++  // camera faults, which turns off AEB. So the camera also keeps the brake while neither asks for any.
++  // Bits 18 and 25 come with full braking, or alone and without pressure when the driver brakes before the warning.
++  // They have to reach the car too: the camera faulted 0.55 s after they didn't.
++  if (msg_matches(msg, MSG_SUBARU_PG_ES_Brake, SUBARU_PG_CAM_BUS)) {
++    bool precharge = GET_BIT(msg, 22U) && !safety.cruise_engaged_prev;
++    safety.subaru_pcb_warning_prev = safety.subaru_pcb_warning;
++    safety.subaru_pcb_warning = subaru_pg_pcb_warning(msg);
++    bool full_braking = GET_BIT(msg, 18U) || GET_BIT(msg, 25U);
++    bool aeb_event = GET_BIT(msg, 19U) || full_braking || (safety.subaru_pcb_warning != 0U) || precharge;
++    int stock_brake = (int)GET_BYTES_LE(msg, 0, 2);
++    if (safety.subaru_stock_aeb) {
++      safety.subaru_stock_aeb = (aeb_event && ((stock_brake > 0) || (safety.subaru_brake == 0))) || (stock_brake > safety.subaru_brake);
++    } else {
++      safety.subaru_stock_aeb = aeb_event && (stock_brake >= safety.subaru_brake);
++    }
++  }
++
+   if (msg_matches(msg, MSG_SUBARU_PG_Throttle, SUBARU_PG_MAIN_BUS)) {
++    safety.subaru_throttle_pedal[safety.subaru_throttle_pedal_idx] = msg->data[0];
++    safety.subaru_throttle_pedal_idx = (safety.subaru_throttle_pedal_idx + 1U) % SUBARU_PEDAL_HISTORY_LEN;
+     safety.gas_pressed = msg->data[0] != 0U;
+   }
+ }
+@@ -79,9 +177,58 @@ static bool subaru_preglobal_tx_hook(const CANPacket_t *msg) {
+     }
+   }
+ 
++  if (safety_setup.subaru_longitudinal) {
++    const LongitudinalLimits limits = subaru_pg_long_limits();
++    bool violation = false;
++
++    if (msg->addr == MSG_SUBARU_PG_ES_Brake) {
++      const int brake = (int)GET_BYTES_LE(msg, 0, 2);
++      // only the camera may claim AEB. openpilot can relay the warning from the camera's last two messages
++      const uint32_t false_warning = subaru_pg_pcb_warning(msg) & ~(safety.subaru_pcb_warning | safety.subaru_pcb_warning_prev);
++      const bool aeb_claim = (false_warning != 0U) || GET_BIT(msg, 18U) || GET_BIT(msg, 19U) || GET_BIT(msg, 25U);
++      violation = longitudinal_brake_checks(brake, limits) || aeb_claim;
++      // a refused brake can't hold off stock AEB
++      safety.subaru_brake = violation ? 0 : brake;
++      violation |= safety.subaru_stock_aeb;
++    }
++
++    if (msg->addr == MSG_SUBARU_PG_ES_Distance) {
++      const uint32_t throttle = GET_BYTES_LE(msg, 0, 2);
++      // the bits above the throttle are always 1 on stock; 2 was seen commanding full throttle
++      const bool stock_top_bits = (throttle >> 13) == 1U;
++      const uint32_t gas = throttle & 0x1FFFU;
++      violation = longitudinal_gas_checks((int)gas, limits) || !stock_top_bits || safety.subaru_stock_aeb;
++    }
++
++    if (msg->addr == MSG_SUBARU_PG_ES_Status) {
++      violation = longitudinal_transmission_rpm_checks((int)GET_BYTES_LE(msg, 2, 2), limits) || safety.subaru_stock_aeb;
++    }
++
++    // the copies sent to the camera must carry the driver's real pedals
++    if (msg->addr == MSG_SUBARU_PG_Brake_Type) {
++      violation = !subaru_pg_seen_brake_pedal(GET_BIT(msg, 46U));
++    }
++
++    if (msg->addr == MSG_SUBARU_PG_Throttle) {
++      // except for a small gas tap that releases the camera's standstill hold
++      const bool hold_release_tap = (msg->data[0] == 5U) && safety.controls_allowed && (vehicle_speed_ms(safety.vehicle_speed.max) < 2.0f);
++      violation = !subaru_pg_seen_throttle_pedal(msg->data[0]) && !hold_release_tap;
++    }
++
++    if (violation) {
++      tx = false;
++    }
++  }
++
+   return tx;
+ }
+ 
++static bool subaru_preglobal_fwd_hook(int bus_num, int addr) {
++  const uint32_t es_addr = (uint32_t)addr;
++  const bool es_long = (es_addr == MSG_SUBARU_PG_ES_Distance) || (es_addr == MSG_SUBARU_PG_ES_Brake) || (es_addr == MSG_SUBARU_PG_ES_Status);
++  return ((unsigned int)bus_num == SUBARU_PG_CAM_BUS) && es_long && safety_setup.subaru_longitudinal && !safety.subaru_stock_aeb;
++}
++
+ static safety_config subaru_preglobal_init(uint16_t param) {
+   static const CanMsg SUBARU_PG_TX_MSGS[] = {
+     SUBARU_PG_COMMON_TX_MSGS
+@@ -92,13 +239,18 @@ static safety_config subaru_preglobal_init(uint16_t param) {
+     SUBARU_PG_STOP_AND_GO_TX_MSGS
+   };
+ 
+-  // TODO: do checksum and counter checks after adding the signals to the outback dbc file
++  static const CanMsg SUBARU_PG_LONG_TX_MSGS_LIST[] = {
++    SUBARU_PG_LONG_TX_MSGS
++  };
++
+   static const RxCheck subaru_preglobal_rx_checks[] = {
+-    {.msg = {{MSG_SUBARU_PG_Throttle,       SUBARU_PG_MAIN_BUS, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+-    {.msg = {{MSG_SUBARU_PG_Steering_Torque, SUBARU_PG_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+-    {.msg = {{MSG_SUBARU_PG_CruiseControl,   SUBARU_PG_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+-    {.msg = {{MSG_SUBARU_PG_Wheel_Speeds,    SUBARU_PG_MAIN_BUS, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+-    {.msg = {{MSG_SUBARU_PG_Brake_Pedal,     SUBARU_PG_MAIN_BUS, 4, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
++    SUBARU_PG_COMMON_RX_CHECKS
++  };
++
++  static const RxCheck subaru_preglobal_long_rx_checks[] = {
++    SUBARU_PG_COMMON_RX_CHECKS
++    {.msg = {{MSG_SUBARU_PG_Brake_Type,    SUBARU_PG_MAIN_BUS, 7, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
++    {.msg = {{MSG_SUBARU_PG_ES_Brake,      SUBARU_PG_CAM_BUS,  8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+   };
+ 
+   subaru_common_init();
+@@ -107,8 +259,17 @@ static safety_config subaru_preglobal_init(uint16_t param) {
+ 
+   safety_setup.subaru_pg_reversed_driver_torque = GET_FLAG(param, SUBARU_PG_PARAM_REVERSED_DRIVER_TORQUE);
+ 
++  safety_setup.subaru_longitudinal = false;
++#ifdef ALLOW_DEBUG
++  const uint16_t SUBARU_PG_PARAM_LONGITUDINAL = 2;
++  safety_setup.subaru_longitudinal = GET_FLAG(param, SUBARU_PG_PARAM_LONGITUDINAL);
++#endif
++
+   safety_config ret = safety_setup.subaru_stop_and_go ? BUILD_SAFETY_CFG(subaru_preglobal_rx_checks, subaru_pg_stop_and_go_tx_msgs) : \
+                                            BUILD_SAFETY_CFG(subaru_preglobal_rx_checks, SUBARU_PG_TX_MSGS);
++  if (safety_setup.subaru_longitudinal) {
++    ret = BUILD_SAFETY_CFG(subaru_preglobal_long_rx_checks, SUBARU_PG_LONG_TX_MSGS_LIST);
++  }
+   return ret;
+ }
+ 
+@@ -116,6 +277,7 @@ const safety_hooks subaru_preglobal_hooks = {
+   .init = subaru_preglobal_init,
+   .rx = subaru_preglobal_rx_hook,
+   .tx = subaru_preglobal_tx_hook,
++  .fwd = subaru_preglobal_fwd_hook,
+ };
+ 
+ #endif  // SAFETY_MODES_SUBARU_PREGLOBAL_H
+diff --git a/opendbc_repo/opendbc/safety/tests/common.py b/opendbc_repo/opendbc/safety/tests/common.py
+index cb090881..9ac47f9c 100644
+--- a/opendbc_repo/opendbc/safety/tests/common.py
++++ b/opendbc_repo/opendbc/safety/tests/common.py
+@@ -1156,7 +1156,11 @@ class SafetyTest(SafetyTestBase):
+             if attr == 'TestHyundaiCanfdLKASteeringLongEV' and current_test.startswith('TestToyota'):
+               tx = list(filter(lambda m: m[0] not in [0x160, ], tx))
+             if attr.startswith('TestHyundaiCanfdLFASteeringCCNC') and current_test.startswith('TestSubaruPreglobal'):
+-              tx = list(filter(lambda m: m[0] not in [0x161, ], tx))
++              tx = list(filter(lambda m: m[0] not in [0x161, 0x162], tx))
++
++            # Rivian longitudinal actuating message overlaps with the pre-global Subaru brake message
++            if attr == 'TestRivianLongitudinalSafety' and current_test.startswith('TestSubaruPreglobal'):
++              tx = list(filter(lambda m: m[0] not in [0x160, ], tx))
+ 
+             # Volkswagen MQB longitudinal actuating message overlaps with the Subaru lateral actuating message
+             if attr == 'TestVolkswagenMqbLongSafety' and current_test.startswith('TestSubaru'):
+diff --git a/opendbc_repo/opendbc/safety/tests/subaru_preglobal_aeb_events.json b/opendbc_repo/opendbc/safety/tests/subaru_preglobal_aeb_events.json
+new file mode 100644
+index 00000000..23fd1666
+--- /dev/null
++++ b/opendbc_repo/opendbc/safety/tests/subaru_preglobal_aeb_events.json
+@@ -0,0 +1,16 @@
++{
++ "source": "Camera ES_Brake (0x160, bus 2) frames, raw, from drives of a 2019 Outback 2.5 (SUBARU_OUTBACK_PREGLOBAL_2018). driver_braking_frames: the driver braked at 7 mph before any warning, and the camera faulted because none of this reached the car. events: every camera frame from about 1 s before to a few seconds after each of eight EyeSight pre-collision braking events. The first six are true activations on a car ahead. The first four are from stock drives on 2026-12-17 and 18. The next two are from 2026-12-21, with openpilot longitudinal on and the camera's braking passed through by safety. The last two are from 2026-12-22. The first of them is driving up to a garage with openpilot longitudinal on but not engaged. That event ends where the camera faulted: safety had stopped passing the warning through when the braking ended, 0.6 s before. The last is with openpilot engaged behind a slowing car. openpilot asked for a pressure of 99 when the camera warned, and the driver pressed the gas at the peak without braking. The car's cruise was off in all but the sixth, where it was engaged until about 0.1 s after the warning, and the last, where it was engaged throughout. acc_braking_frames: every distinct frame (counter and checksum aside) of the camera's ACC braking with the car's cruise engaged and pressure on, acc_braking_count frames in all.",
++ "events": {
++  "16 mph, full stop, peak 1007": "0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 050040000000054a 0a00c108000006d9 0f00c108000007df 1400c108000000dd 1400c108000001de 1400c108000002df 1400c108000003e0 1400c108000004e1 1400c108000005e2 1400c108000006e3 1400c108000007e4 1400c108000000dd 1400c108000001de 1400c108000002df 1400c108000003e0 1400c108000004e1 1400c108000005e2 1400c108000006e3 1400c108000007e4 3b008908000000cc 6b0099080000010d 9a0099080000023d ca0099080000036e fb009908000004a0 2b019908000005d2 3b019908000006e3 6801990800000711 8501990800000027 8501990800000128 8501990800000229 e903990800000390 ef03990800000497 ce03990800000577 ce03990800000678 c00399080000076b c003990800000064 bb03990800000160 ac03990800000252 9c03990800000343 6e03990800000416 01039908000005aa b60299080000065f 6b02990800000715 0a029908000000ad f70199080000019a e90199080000028d af01990800000354 9e01990800000444 6b01990800000512 630199080000060b 630199080000070c 6301990800000005 e30098000000017c 000098000000029a 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717",
++  "38 mph to 9 mph, peak 1111": "0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0500400000000045 0a00c108000001d4 0f00c108000002da 000081080000038c 000001080000040d 000001080000050e 000001080000060f 0000010800000710 0000010800000009 000001080000010a 000001080000020b 000001080000030c 000001080000040d 0500410800000553 0a00c108000006d9 0f00c108000007df 1400c108000000dd 1400c108000001de 1400c108000002df 1400c108000003e0 1400c108000004e1 1400c108000005e2 39009908000006e0 7f00990800000727 c300990800000064 09019908000001ac 16019908000002ba 1d019908000003c2 680199080000040e b101990800000558 fa019908000006a2 42029908000007ec 38049d0a000000e3 38049d0a000001e4 18049d0a000002c5 00049d0a000003ae fd039d0a000004ab fd039d0a000005ac fd039d0a000006ad 28049d0a000007da 3a049d0a000000e5 47049d0a000001f3 54049d0a00000201 2f049d0a000003dd 50049d0a000004ff 3c049d0a000005ec 52049d0a00000603 52049d0a00000704 57049d0a00000002 57049d0a00000103 28049d0a000002d5 06049d0a000003b4 e7039d0a00000495 a3039d0a00000552 97039d0a00000647 28039d0a000007d9 ba029d0a00000063 46029908000001ea f001990800000294 7d01990800000322 5a01990800000400 32019800000005d0 1d019800000006bc ed0098000000078c 58009800000000f0 0800880000000191 000088000000028a 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202",
++  "17 mph, pre-charge 0.9 s before the warning, peak 187": "0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0500400000000247 0a00c000000003cd 0f00c000000004d3 1400c000000005d9 1400c000000006da 1400c000000007db 1400c000000000d4 1400c000000001d5 1400c000000002d6 1400c000000003d7 1400c000000004d8 1400c000000005d9 1400c000000006da 1400c000000007db 1400c000000000d4 1400c000000001d5 1400c000000002d6 1400c000000003d7 1400c108000004e1 1400c108000005e2 1400c108000006e3 1400c108000007e4 1400c108000000dd 000081080000018a 4400190800000267 670099080000030b 8b00990800000430 b000990800000556 bb00990800000662 a40099080000074c 9e0099080000003f 780099080000011a 5b009908000002fe 3e009908000003e2 000091080000049d 000011080000051e 000011080000061f 0000110800000720 0000110800000019 000011080000011a 000011080000021b 000011080000031c 000011080000041d 000011080000051e 000011080000061f 0000110800000720 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404",
++  "15 mph, full stop, peak 450": "0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0500400000000449 0a00c108000005d8 0f00c108000006de 7a00890800000712 b600890800000047 f400890800000186 32018908000002c6 7101990800000316 af01990800000455 c201990800000569 c20199080000066a a50199080000074e 9a0199080000003c 9201990800000135 8c01990800000230 8401990800000329 7f01990800000425 7f01990800000526 7f01990800000627 7f01990800000728 7f01990800000021 7f01990800000122 7f01990800000223 7f01990800000324 7f01990800000425 7f01990800000526 7f01990800000627 7f01990800000728 7f01990800000021 7f01990800000122 7f01990800000223 9201990800000337 740199080000041a 58019908000005ff 2d019908000006d5 18019908000007c1 fe0099080000009f ea0099080000018c d000990800000273 b400990800000358 970099080000043c 000091080000059e 000011080000061f 0000110800000720 0000110800000019 000011080000011a 000011080000021b 000011080000031c 000011080000041d 000011080000051e 000011080000061f 0000110800000720 0000110800000019 000011080000011a 000011080000021b 000011080000031c 000011080000041d 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505",
++  "20 mph, peak 1402, openpilot longitudinal on": "0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 050040000000064b 0a00c108000007da 0f00c108000000d8 1400c108000001de 1400c108000002df 1400c108000003e0 1400c108000004e1 1400c108000005e2 1400c108000006e3 1400c108000007e4 1400c108000000dd 1400c108000001de 39008908000002cc 7500890800000309 af00990800000454 e300990800000589 ed00990800000694 f000990800000798 f700990800000098 37019908000001da 18049908000002bf 57049908000003ff a20499080000044b c3049d0a00000573 13059d0a000006c5 29059d0a000007dc 36059d0a000000e2 46059d0a000001f3 67059d0a00000215 7a059d0a00000329 24059d0a000004d4 24059d0a000005d5 24059d0a000006d6 ab049d0a0000075d 57049d0a00000002 d5039d0a00000180 f40399080000029a 7103990800000318 ec02990800000493 7002990800000518 f101990800000699 af01990800000758 53019908000000f5 3d019908000001e0 9c0099080000023f 58009908000003fc 14009908000004b9 0000890800000596 000001080000060f 0000010800000710 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000 0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 0000000000000000",
++  "5 mph, peak 300, openpilot engaged at the warning": "0000800000000080 0000800000000181 0000800000000282 0000800000000383 0000800000000484 0000800000000585 0000800000000686 0000800000000787 0000800000000080 0000800000000181 0000800000000282 0000800000000383 0000800000000484 0000800000000585 0000800000000686 0500c000000007cc 2200c000000000e2 4400c00000000105 7400c00000000236 aa00c0000000036d eb00c108000004b8 2c01c108000005fb e400d108000006c3 00009108000007a0 0000110800000019 2c0019080000014e 56009908000002f9 5d00990800000301 5d00990800000402 5d00990800000503 5d00990800000604 53009908000007fb 4e009908000000ef 4e009908000001f0 4a009908000002ed 4e009908000003f2 4e009908000004f3 4f009908000005f5 4f009908000006f6 4e009908000007f6 4e009908000000ef 2c009908000001ce 000091080000029b 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515 0000100000000616 0000100000000717 0000100000000010 0000100000000111 0000100000000212 0000100000000313 0000100000000414 0000100000000515",
++  "3 mph, peak 20, warning outlasts the braking by 0.6 s": "0000000000000606 0000000000000707 0500400000000045 0a00c108000001d4 0f00c108000002da 1400c108000003e0 1400c108000004e1 1400c108000005e2 1400c108000006e3 1400c108000007e4 1400c108000000dd 000081080000018a 000001080000020b 000001080000030c 000001080000040d 000001080000050e 000001080000060f 0000010800000710 0000010800000009 000001080000010a 000001080000020b 000001080000030c 000001080000040d",
++  "32 mph, peak 912, openpilot engaged and the driver not braking": "ef00c000000005b4 f400c000000006ba fb00c000000007c2 0c01c000000000cd 1a01c000000001dc 2401c000000002e7 2b01c000000003ef 3901c000000004fe 4e01c00000000514 5d01c00000000624 6f01c00000000737 8701c00000000048 9c01c0000000015e aa01c0000000026d b801c0000000037c cd01c00000000492 de01c000000005a4 ec01c000000006b3 0502c000000007ce 2802c000000000ea 4902c10800000115 6402d10800000241 7902d10800000357 8a02d10800000469 9a02d1080000057a a802d10800000689 b302d10800000795 ba02d10800000095 c502d108000001a1 d102d108000002ae dc02d108000003ba e802d108000004c7 0103d108000005e2 2303d10800000605 3f03d10800000722 5503d10800000031 6703d10800000144 7503d10800000253 7e03d1080000035d 8503d10800000465 8a03d1080000056b 9003d10800000672 2803d1080000070b cf02d108000000aa 7702d10800000153 1f02d108000002fc c801d108000003a5 6301d10800000441 fb00d108000005d9 9500d10800000674 3100d10800000711 0000810800000089 000081080000018a 000081080000028b 0000800000000383 0000800000000484 0000800000000585 0000800000000686 0000800000000787 0000800000000080 0000800000000181 0000800000000282 0000800000000383 0000800000000484 0000800000000585 0000800000000686 0000800000000787 0000800000000080 0000800000000181 0000800000000282 0000800000000383 0000800000000484 0000800000000585 0000800000000686 0000800000000787 0000800000000080"
++ },
++ "driver_braking_frames": "0000000000000303 000004020000040a 000004020000050b 000004020000060c 000004020000070d 0000040200000006 0000040200000107 0000040200000208 0000040200000309 000004020000040a 000004020000050b 000004020000060c",
++ "acc_braking_count": 5204,
++ "acc_braking_frames": "0100c000000005c6 0300c000000007ca 0500c000000004c9 0600c000000007cd 0800c000000001c9 0a00c000000006d0 0b00c000000003ce 0d00c000000005d2 0f00c000000007d6 1000c000000007d7 1100c000000002d3 1200c000000006d8 1200d000000003e5 1400d000000001e5 1400c000000000d4 1600c000000007dd 1600d000000000e6 1700c000000003da 1700d000000007ee 1900d000000003ec 1900c000000005de 1b00c000000000db 1b00d000000003ee 1c00d000000001ed 1c00c000000000dc 1e00c000000004e2 1e00d000000000ee 2000d000000002f2 2000c000000001e1 2100c000000003e4 2200d000000005f7 2200c000000006e8 2300c000000002e5 2300d000000004f7 2400c000000005e9 2500c000000007ec 2500d000000004f9 2600c000000002e8 2700c000000004eb 2700d000000003fa 2800d000000001f9 2800c000000003eb 2900c000000006ef 2a00c000000002ec 2a00d000000001fb 2b00c000000003ee 2c00c000000005f1 2c00d000000001fd 2d00d000000000fd 2d00c000000001ee 2e00c000000005f3 2f00c000000007f6 2f00d000000000ff 3000c000000004f4 3100c000000007f8 3100d00000000708 3200c000000000f2 3300d0000000070a 3300c000000007fa 3400d0000000060a 3400c000000006fa 3500c000000005fa 3600c000000001f7 3600d0000000040a 3700c000000007fe 3800d0000000050d 3800c000000000f8 3900d0000000040d 3900c000000001fa 3a00c000000002fc 3b00d0000000030e 3b00c000000002fd 3c00c000000003ff 3d00d0000000020f 3d00c000000002ff 3e00d0000000010f 3e00c00000000200 3f00c00000000403 4000d00000000010 4000c00000000303 4100c00000000203 4200c00000000507 4200d00000000719 4300c00000000609 4400c0000000070b 4400d0000000061a 4500c00000000005 4500d0000000051a 4600c00000000309 4700c00000000108 4700d0000000041b 4800c0000000040c 4900c0000000020b 4900d0000000031c 4a00c0000000030d 4a00d0000000021c 4c00c00000000511 4c00d0000000011d 4d00c00000000411 4e00c00000000614 4e00d00000000624 4f00c00000000110 4f00d00000000423 5000c00000000111 5100c00000000314 5100d00000000324 5200c00000000214 5300c00000000518 5300d0000000072a 5500d0000000072c 5500c00000000015 5600c00000000117 5600d00000000026 5800c00000000018 5a00d0000000042e 5a00c0000000011b 5b00c0000000031e 5b00d0000000032e 5c00c0000000031f 5d00d00000000633 5d00c0000000001d 5f00d00000000635 5f00c00000000524 6000c00000000222 6000d00000000636 6200c00000000426 6200d00000000537 6400d0000000063a 6400c00000000327 6600c00000000329 6600d0000000043a 6700c00000000128 6700d0000000053c 6800c0000000042c 6900d00000000740 6900c0000000042d 6b00c0000000002b 6b00d00000000641 6c00c00000000531 6c00d0000000013d 6e00d00000000442 6e00c0000000012f 7000c00000000636 7000d00000000040 7100c00000000233 7100d00000000748 7300d00000000144 7300c0000000073a 7400c00000000539 7500d00000000348 7500c00000000035 7700c00000000138 7700d0000000054c 7800d0000000024a 7800c0000000033b 7a00d0000000024c 7a00c0000000043e 7c00c00000000642 7c00d0000000034f 7d00c00000000340 7d00d00000000350 7e00c00000000240 7f00c00000000746 7f00d00000000251 8100d00000000152 8100c00000000647 8200d00000000456 8200c00000000446 8400d00000000155 8500c00000000449 8600c00000000349 8600d00000000056 8800d00000000058 8800c0000000054d 8900c0000000044d 8900d00000000760 8b00c00000000550 8b00d0000000025d 8c00c00000000551 8d00d00000000663 8d00c00000000754 8e00d00000000765 8e00c00000000755 9000c00000000050 9000d00000000363 9200d00000000769 9200c00000000355 9300d00000000467 9500d0000000066b 9500c00000000055 9700c0000000065d 9700d00000000067 9900c00000000760 9900d0000000036c 9a00c00000000761 9a00d0000000036d 9c00d00000000571 9c00c0000000035f 9d00c00000000461 9e00c0000000005e 9e00d00000000775 9f00c00000000160 9f00d00000000170 a100c00000000061 a100d00000000273 a300d00000000477 a300c00000000669 a400c00000000165 a400d00000000276 a600c00000000268 a600d00000000379 a800c0000000026a a800d00000000078 aa00d0000000037d aa00c0000000046e ab00d0000000047f ab00c00000000570 ad00c00000000370 ad00d00000000784 ae00c00000000371 af00d00000000281 af00c00000000675 b000d00000000585 b000c00000000777 b200d00000000385 b400d00000000185 b400c00000000478 b600d0000000068c b600c0000000067c b700d00000000087 b700c00000000077 b800c0000000047c b900d0000000068f bb00d0000000048f bb00c00000000580 bd00d0000000018e bd00c0000000017e be00d0000000008e be00c0000000017f c000c00000000585 c000d00000000595 c100c00000000788 c200d00000000496 c300d00000000295 c500d00000000095 c500c00000000287 c700d0000000079e c900d0000000069f c900c0000000028b ca00d0000000059f ca00c0000000038d cb00c00000000691 cc00d0000000039f ce00d000000004a2 d000d000000003a3 d000c00000000494 d100c00000000798 d100d000000003a4 d300d000000002a5 d500c00000000095 d500d000000002a7 d600d000000002a8 d800d000000001a9 da00d000000001ab dc00d000000001ad dd00d000000000ad df00d000000002b1 e100d000000007b8 e100c000000006a7 e300d000000004b7 e400d000000003b7 e600d000000003b9 e800d000000004bc ea00d000000000ba ea00c000000007b1 eb00d000000005c0 ed00d000000005c2 ef00d000000006c5 f000d000000007c7 f200d000000000c2 f400d000000000c4 f600d000000001c7 f700d000000002c9 f800d000000005cd f900d000000003cc fb00d000000003ce fd00d000000004d1 fe00d000000004d2 0001d000000005d6 0201d000000003d6 0301d000000006da 0501d000000004da 0701d000000007df 0901d000000006e0 0a01d000000000db 0c01d000000001de 0e01d000000007e6 1001d000000001e2 1101d000000002e4 1301d000000002e6 1501d000000003e9 1601d000000000e7 1801d000000004ed 1a01d000000005f0 1c01d000000006f3 1d01d000000007f5 1f01d000000001f1 2101d000000004f6 2301d000000001f5 2401d000000002f7 2601d000000004fb 2801d000000005fe 2a01d00000000601 2b01d000000000fc 2d01d000000001ff 2f01d00000000303 3001d00000000506 3401d0000000060b 3701d00000000109 3b01d0000000000c 3d01d00000000715 3e01d00000000110 4001d00000000011 4201d00000000215 4301d00000000014 4501d00000000218 4701d00000000119 4901d0000000011b 4a01d00000000722 4e01d00000000221 5001d00000000324 5101d00000000527 5301d00000000428 5501d0000000052b 5701d0000000072f 5801d0000000012a 5a01d0000000022d 5d01d00000000331 5f01d00000000434 6301d00000000539 6401d0000000063b 6601d0000000053c 6801d00000000740 6a01d00000000641 6d01d0000000003e 6f01d00000000141 7201d00000000245 7401d00000000348 7601d0000000054c 7801d00000000750 7f01d00000000353 8001d00000000556 8b01d0000000025e 9201d00000000669 9701d00000000169 a301d0000000077b a501d00000000076 b101d00000000789 b401d00000000085 bd01d00000000694 c401d00000000196 c901d0000000059f d401d000000002a7 d701d000000004ac e301d000000003b7 f101d000000004c6 fe01d000000005d4 ff01d000000001d1 0d02d000000006e5 1a02d000000007f3 1d02d000000007f6 2802d00000000600 2d02d000000000ff 3402d0000000050b 3b02d0000000010e 4002d00000000416 4702d0000000021b 4e02d00000000323 5002d00000000325 5702d0000000042d 5d02d00000000534 6002d00000000638 6402d0000000073d 6502d00000000037 6702d0000000013a 6902d0000000023d 6b02d00000000340 6c02d00000000543"
++}
+diff --git a/opendbc_repo/opendbc/safety/tests/test_subaru_preglobal.py b/opendbc_repo/opendbc/safety/tests/test_subaru_preglobal.py
+index 14ec1a21..d7b23d10 100755
+--- a/opendbc_repo/opendbc/safety/tests/test_subaru_preglobal.py
++++ b/opendbc_repo/opendbc/safety/tests/test_subaru_preglobal.py
+@@ -1,10 +1,21 @@
+ #!/usr/bin/env python3
++import json
+ import unittest
++from pathlib import Path
+ 
++import numpy as np
++
++from opendbc.car.common.conversions import Conversions as CV
+ from opendbc.car.structs import CarParams
+ from opendbc.car.subaru.values import SubaruSafetyFlags
+ from opendbc.sunnypilot.car.subaru.values_ext import SubaruSafetyFlagsSP
+ import opendbc.safety.tests.common as common
++from opendbc.safety.tests.libsafety import libsafety_py
++
++# the stock camera's ES_Brake during eight AEB events, and during its normal ACC braking
++AEB_EVENTS = json.loads((Path(__file__).parent / "subaru_preglobal_aeb_events.json").read_text())
++
++
+ class TestSubaruPreglobalSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest):
+   SAFETY_MODEL = CarParams.SafetyModel.subaruPreglobal
+ 
+@@ -27,8 +38,7 @@ class TestSubaruPreglobalSafety(common.CarSafetyTest, common.DriverTorqueSteerin
+     return self.packer.make_can_msg_safety("Steering_Torque", 0, values)
+ 
+   def _speed_msg(self, speed):
+-    # subaru safety doesn't use the scaled value, so undo the scaling
+-    values = {s: speed*0.0592 for s in ["FR", "FL", "RR", "RL"]}
++    values = {s: speed for s in ["FR", "FL", "RR", "RL"]}
+     return self.packer.make_can_msg_safety("Wheel_Speeds", 0, values)
+ 
+   def _user_brake_msg(self, brake):
+@@ -58,5 +68,222 @@ class TestSubaruPreglobalStopAndGoSafety(TestSubaruPreglobalSafety):
+   TX_MSGS = TestSubaruPreglobalSafety.TX_MSGS + [[0x140, 2], [0xD1, 2]]
+ 
+ 
++class TestSubaruPreglobalLongitudinalSafety(TestSubaruPreglobalReversedDriverTorqueSafety, common.LongitudinalGasBrakeSafetyTest):
++  SAFETY_PARAM = SubaruSafetyFlags.PREGLOBAL_REVERSED_DRIVER_TORQUE | SubaruSafetyFlags.LONG
++
++  TX_MSGS = TestSubaruPreglobalSafety.TX_MSGS + [[0x160, 0], [0x162, 0], [0xD3, 2], [0x140, 2]]
++  RELAY_MALFUNCTION_ADDRS = {0: (0x164, 0x161, 0x160, 0x162), 2: (0xD3, 0x140)}
++  FWD_BLACKLISTED_ADDRS = {2: [0x160, 0x161, 0x162, 0x164], 0: [0xD3, 0x140]}
++
++  MIN_GAS = 808
++  INACTIVE_GAS = 1818
++  MAX_POSSIBLE_GAS = 2**13
++  MIN_BRAKE = 0
++  MAX_BRAKE = 600
++  MAX_POSSIBLE_BRAKE = 2**16
++  MAX_RPM = 3600
++
++  def _max_gas(self, speed):
++    return min(int(np.interp(speed + 1., [2., 5., 29.], [2550., 2916., 4250.])), 4100)
++
++  def setUp(self):
++    super().setUp()
++    self.MAX_GAS = self._max_gas(0.)
++
++  def _send_brake_msg(self, brake, bus=0, **bits):
++    return self.packer.make_can_msg_safety("ES_Brake", bus, {"Brake_Pressure": brake, **bits})
++
++  def _send_gas_msg(self, gas, top_bits=1):
++    return self.packer.make_can_msg_safety("ES_Distance", 0, {"Cruise_Throttle": gas, "Signal1": top_bits})
++
++  def _send_rpm_msg(self, rpm):
++    return self.packer.make_can_msg_safety("ES_Status", 0, {"Cruise_RPM": rpm})
++
++  def _brake_type_msg(self, bus, pedal, cruise_braking=0):
++    return self.packer.make_can_msg_safety("Brake_Type", bus, {"Brake_Cruise_On": cruise_braking, "Brake_Pedal_On": pedal})
++
++  def _throttle_msg(self, bus, raw_pedal):
++    msg = self.packer.make_can_msg_safety("Throttle", bus, {})
++    msg[0].data[0] = raw_pedal
++    return msg
++
++  def test_rpm_safety_check(self):
++    self._generic_limit_safety_check(self._send_rpm_msg, 0, self.MAX_RPM, 0, 2**16, 1)
++
++  def test_max_gas_follows_speed(self):
++    self.safety.set_controls_allowed(True)
++    for speed in (0., 1., 2., 5., 10., 20., 35.):
++      self._reset_speed_measurement(speed * CV.MS_TO_KPH)
++      limit = self._max_gas(self.safety.get_vehicle_speed_max())
++      self.assertTrue(self._tx(self._send_gas_msg(limit)), speed)
++      self.assertFalse(self._tx(self._send_gas_msg(limit + 1)), speed)
++
++  def test_gas_top_bits(self):
++    self.safety.set_controls_allowed(True)
++    for gas in (self.INACTIVE_GAS, self.MAX_GAS):
++      for top_bits in range(8):
++        self.assertEqual(top_bits == 1, self._tx(self._send_gas_msg(gas, top_bits)))
++
++  def test_brake_type_copy(self):
++    for pedal in (0, 1):
++      for _ in range(10):
++        self._rx(self._brake_type_msg(0, pedal))
++      for cruise_braking in (0, 1):
++        self.assertTrue(self._tx(self._brake_type_msg(2, pedal, cruise_braking)))
++        self.assertFalse(self._tx(self._brake_type_msg(2, 1 - pedal, cruise_braking)))
++    # a copy sent just after the pedal changes may still carry the old state
++    self._rx(self._brake_type_msg(0, 0))
++    for pedal in (0, 1):
++      self.assertTrue(self._tx(self._brake_type_msg(2, pedal)))
++
++  def test_throttle_copy(self):
++    # any of the driver's last ten pedal frames is fine, nothing else is
++    for pedals in (range(10, 20), range(40, 60, 2)):
++      for pedal in pedals:
++        self._rx(self._throttle_msg(0, pedal))
++      for pedal in range(256):
++        self.assertEqual(pedal in pedals, self._tx(self._throttle_msg(2, pedal)), pedal)
++
++  def test_hold_release_gas_tap(self):
++    for _ in range(10):
++      self._rx(self._throttle_msg(0, 0))
++    for controls_allowed in (False, True):
++      for speed in (0., 1., 3.):
++        self._reset_speed_measurement(speed * CV.MS_TO_KPH)
++        self.safety.set_controls_allowed(controls_allowed)
++        self.assertEqual(controls_allowed and speed < 2., self._tx(self._throttle_msg(2, 5)))
++        self.assertFalse(self._tx(self._throttle_msg(2, 6)))
++
++  def test_openpilot_cannot_claim_aeb(self):
++    self.safety.set_controls_allowed(True)
++    for bit in ("PCB_Warning", "PCB_Full", "PCB_Braking", "PCB_Full_2", "PCB_Warning_2"):
++      self.assertFalse(self._tx(self._send_brake_msg(100, **{bit: 1})), bit)
++
++  def test_openpilot_relays_camera_warning(self):
++    # while openpilot brakes harder than the camera, its message may carry the warning the camera is giving, and only that one
++    self.safety.set_controls_allowed(True)
++    self._rx(self._pcm_status_msg(True))
++    warnings = ("PCB_Warning", "PCB_Warning_2")
++    for bit in warnings:
++      for camera_brake in (0, 99):
++        self.assertTrue(self._tx(self._send_brake_msg(100)))
++        self._rx(self._send_brake_msg(camera_brake, 2, **{bit: 1}))
++        self.assertFalse(self._stock_aeb())
++        for other in ("PCB_Warning", "PCB_Full", "PCB_Braking", "PCB_Full_2", "PCB_Warning_2"):
++          self.assertEqual(other == bit, self._tx(self._send_brake_msg(100, **{other: 1})), (bit, other))
++        # openpilot's copy can be one camera frame old
++        self.assertTrue(self._tx(self._send_brake_msg(100)))
++        self._rx(self._send_brake_msg(0, 2))
++        self.assertTrue(self._tx(self._send_brake_msg(100, **{bit: 1})))
++        self._rx(self._send_brake_msg(0, 2))
++        self.assertFalse(self._tx(self._send_brake_msg(100, **{bit: 1})))
++
++  def _stock_aeb(self):
++    """Who has the brake: all three of the camera's messages are forwarded and openpilot's blocked, or the reverse"""
++    camera = {self.safety.safety_fwd_hook(2, addr) == 0 for addr in (0x160, 0x161, 0x162)}
++    openpilot = {self._tx(self._send_gas_msg(self.INACTIVE_GAS)), self._tx(self._send_rpm_msg(0))}
++    self.assertEqual(1, len(camera))
++    self.assertEqual({not c for c in camera}, openpilot)
++    return camera.pop()
++
++  def test_stock_aeb(self):
++    self.safety.set_controls_allowed(True)
++    self._rx(self._pcm_status_msg(True))
++
++    # the camera's ACC braking never takes over
++    self._rx(self._send_brake_msg(600, 2, Cruise_Brake_Active=1))
++    self.assertFalse(self._stock_aeb())
++
++    for bit in ("PCB_Braking", "PCB_Full", "PCB_Full_2", "PCB_Warning", "PCB_Warning_2"):
++      self.assertTrue(self._tx(self._send_brake_msg(100)))
++      for pressure, event, stock_aeb in ((0, 1, False), (99, 1, False), (100, 1, True),
++                                         (1, 1, True),       # keeps it while the event asks for any pressure
++                                         (0, 1, False),      # only the warning is left, and openpilot is braking
++                                         (1111, 1, True),
++                                         (101, 0, True),     # event over, but still braking harder than openpilot
++                                         (100, 0, False)):
++        self._rx(self._send_brake_msg(pressure, 2, **{bit: event}))
++        self.assertEqual(stock_aeb, self._stock_aeb(), (bit, pressure, event))
++        self.assertEqual(not stock_aeb, self._tx(self._send_brake_msg(100)))
++
++  def test_stock_aeb_any_pressure(self):
++    # with openpilot not braking, the camera has the whole event, also before and after its braking
++    for bit in ("PCB_Braking", "PCB_Full", "PCB_Full_2", "PCB_Warning", "PCB_Warning_2"):
++      for pressure, event, stock_aeb in ((0, 0, False), (1, 0, False), (0, 1, True), (1, 1, True), (0, 1, True), (0, 0, False)):
++        self._rx(self._send_brake_msg(pressure, 2, **{bit: event}))
++        self.assertEqual(stock_aeb, self._stock_aeb(), (bit, pressure, event))
++
++  def test_openpilot_brakes_during_warning(self):
++    # a warning without pressure doesn't keep openpilot from braking
++    self.safety.set_controls_allowed(True)
++    self._rx(self._pcm_status_msg(True))
++    self._rx(self._send_brake_msg(0, 2, PCB_Warning=1))
++    self.assertTrue(self._stock_aeb())
++    self.assertFalse(self._tx(self._send_brake_msg(1)))
++    self._rx(self._send_brake_msg(0, 2, PCB_Warning=1))
++    self.assertFalse(self._stock_aeb())
++    self.assertTrue(self._tx(self._send_brake_msg(1)))
++
++  def test_refused_brake_does_not_hold_off_stock_aeb(self):
++    for controls_allowed, brake, bits in ((True, self.MAX_BRAKE + 1, {}), (True, 100, {"PCB_Braking": 1}), (False, 100, {})):
++      self._rx(self._send_brake_msg(0, 2))
++      self.safety.set_controls_allowed(controls_allowed)
++      self.assertFalse(self._tx(self._send_brake_msg(brake, **bits)))
++      self._rx(self._send_brake_msg(50, 2, PCB_Braking=1))
++      self.assertTrue(self._stock_aeb())
++
++  def test_stock_aeb_reset_on_init(self):
++    self._rx(self._send_brake_msg(1111, 2, PCB_Braking=1))
++    self.assertTrue(self._stock_aeb())
++    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
++    self.assertFalse(self._stock_aeb())
++
++  def test_stock_aeb_precharge(self):
++    for cruise_engaged in (False, True):
++      self._rx(self._send_brake_msg(0, 2))
++      self._rx(self._pcm_status_msg(cruise_engaged))
++      self._rx(self._send_brake_msg(5, 2, Cruise_Brake_Active=1))
++      self.assertEqual(not cruise_engaged, self._stock_aeb())
++
++  def _replay(self, frames, cruise_engaged, brake):
++    self._rx(self._pcm_status_msg(cruise_engaged))
++    self.safety.set_controls_allowed(cruise_engaged)
++    for dat in map(bytes.fromhex, frames.split()):
++      self._rx(libsafety_py.make_CANPacket(0x160, 2, dat))
++      stock_aeb = self._stock_aeb()
++      # the camera faults if its warning doesn't reach the car, from either sender
++      warning = {"PCB_Warning": dat[2] & 0x01, "PCB_Warning_2": (dat[3] >> 3) & 0x01}
++      self.assertEqual(not stock_aeb, self._tx(self._send_brake_msg(brake, **warning)))
++      pressure = int.from_bytes(dat[:2], "little")
++      yield pressure, any(warning.values()) or bool(dat[2] & 0x08), pressure if stock_aeb else brake
++
++  def test_logged_aeb_events(self):
++    for name, frames in AEB_EVENTS["events"].items():
++      # not engaged, the whole event reaches the car
++      for dat, (pressure, _, car_brake) in zip(map(bytes.fromhex, frames.split()), self._replay(frames, False, 0), strict=True):
++        self.assertEqual(pressure, car_brake, name)
++        if dat[2] & 0x01 or dat[3] & 0x08:
++          self.assertTrue(self._stock_aeb(), (name, dat.hex()))
++      self._rx(self._send_brake_msg(0, 2))
++      self.assertFalse(self._stock_aeb())
++
++      # engaged and braking, the car gets the camera's stronger braking and is never left without a brake
++      for pressure, aeb_event, car_brake in self._replay(frames, True, 100):
++        self.assertGreater(car_brake, 0, name)
++        if aeb_event and pressure >= 100:
++          self.assertEqual(pressure, car_brake, name)
++      self.assertFalse(self._stock_aeb())
++
++  def test_logged_driver_braking(self):
++    # only bits 18 and 25, without a warning or any pressure
++    for n, dat in enumerate(map(bytes.fromhex, AEB_EVENTS["driver_braking_frames"].split())):
++      self._rx(libsafety_py.make_CANPacket(0x160, 2, dat))
++      self.assertEqual(n > 0, self._stock_aeb())
++
++  def test_logged_acc_braking(self):
++    for _, _, car_brake in self._replay(AEB_EVENTS["acc_braking_frames"], True, 0):
++      self.assertEqual(0, car_brake)
++
++
+ if __name__ == "__main__":
+   unittest.main()
+diff --git a/opendbc_repo/opendbc/sunnypilot/car/subaru/stop_and_go.py b/opendbc_repo/opendbc/sunnypilot/car/subaru/stop_and_go.py
+index 364ff52c..a0c51697 100644
+--- a/opendbc_repo/opendbc/sunnypilot/car/subaru/stop_and_go.py
++++ b/opendbc_repo/opendbc/sunnypilot/car/subaru/stop_and_go.py
+@@ -24,7 +24,8 @@ class SnGCarController:
+   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP):
+     self.CP = CP
+     self.CP_SP = CP_SP
+-    self.enabled = CP_SP.flags & (SubaruFlagsSP.STOP_AND_GO | SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE)
++    self.enabled = CP_SP.flags & (SubaruFlagsSP.STOP_AND_GO | SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE) \
++                   and not CP.openpilotLongitudinalControl
+     self.manual_parking_brake = CP_SP.flags & SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE
+ 
+     self.last_standstill_frame = 0

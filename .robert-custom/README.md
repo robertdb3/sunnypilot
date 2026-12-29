@@ -39,9 +39,10 @@ as current so the daily updater does not create provenance-only churn.
    and 19 in the runbook.)
 4. Rejects patch conflicts and whitespace errors.
 5. Rejects changes to driver monitoring, excessive-actuation checks, `opendbc/safety/`, panda,
-   AGNOS, upstream license files, or stock cereal schemas. The one exception is blended
+   AGNOS, upstream license files, or stock cereal schemas. The one exception is openpilot
    longitudinal (`0020`). It may change the preglobal safety mode, the safety state structs in
-   `declarations.h`, its tests, and the panda firmware built from them, and nothing else under those paths. `build_panda_firmware.sh` rebuilds that
+   `declarations.h`, the RPM check in `longitudinal.h`, its tests, and the panda firmware built from
+   them, and nothing else under those paths. `build_panda_firmware.sh` rebuilds that
    firmware only after reproducing upstream's shipped firmware byte for byte.
 6. Runs the focused regression suite and compiles every changed Python file. When safety code
    changed, it also runs opendbc's full safety suite with 100% line coverage and MISRA

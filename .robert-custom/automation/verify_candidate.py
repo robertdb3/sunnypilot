@@ -23,18 +23,21 @@ PROTECTED_EXACT = {
   "system/hardware/tici/agnos.json",
   "system/hardware/tici/agnos.py",
 }
-# The one deliberate exception: blended longitudinal (patch 0020, notes/preglobal-longitudinal.md §9)
+# The one deliberate exception: openpilot longitudinal (patch 0020, notes/preglobal-longitudinal.md §10)
 # changes the preglobal safety mode and its tests, and ships the panda firmware built from them by
 # build_panda_firmware.sh. validate_candidate.sh holds these to opendbc's safety obligations and rebuilds
 # the firmware to prove it matches. Every other protected path stays closed.
 SAFETY_SOURCE_ALLOWED = {
   # declarations.h: the redundant safety copies (safety_a/safety_b) compare whole structs, so the
-  # blend's camera history has to live in SafetyState rather than in file statics
+  # pedal history and stock AEB state have to live in SafetyState rather than in file statics
   "opendbc_repo/opendbc/safety/declarations.h",
+  # longitudinal.h: adds the transmission RPM check, changes no existing check
+  "opendbc_repo/opendbc/safety/longitudinal.h",
   "opendbc_repo/opendbc/safety/modes/subaru_preglobal.h",
 }
 PROTECTED_ALLOWED = SAFETY_SOURCE_ALLOWED | {
   "opendbc_repo/opendbc/safety/tests/common.py",
+  "opendbc_repo/opendbc/safety/tests/subaru_preglobal_aeb_events.json",
   "opendbc_repo/opendbc/safety/tests/test_subaru_preglobal.py",
   "panda/board/obj/panda_h7.bin.signed",
   "panda/board/obj/panda_h7/main.bin",
