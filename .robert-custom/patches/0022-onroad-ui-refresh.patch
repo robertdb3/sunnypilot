@@ -1,0 +1,467 @@
+diff --git a/openpilot/selfdrive/ui/onroad/hud_renderer.py b/openpilot/selfdrive/ui/onroad/hud_renderer.py
+index cfbefa1..6162617 100644
+--- a/openpilot/selfdrive/ui/onroad/hud_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/hud_renderer.py
+@@ -40,7 +40,7 @@ class Colors:
+   BLACK_TRANSLUCENT = rl.Color(0, 0, 0, 166)
+   WHITE_TRANSLUCENT = rl.Color(255, 255, 255, 200)
+   BORDER_TRANSLUCENT = rl.Color(255, 255, 255, 75)
+-  HEADER_GRADIENT_START = rl.Color(0, 0, 0, 114)
++  HEADER_GRADIENT_START = rl.Color(0, 0, 0, 180)
+   HEADER_GRADIENT_END = rl.BLANK
+ 
+ 
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+index 6c2c9fe..d7b5742 100644
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -3,7 +3,7 @@ import numpy as np
+ import raylib_nb as rl
+ from dataclasses import dataclass, field
+ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
+-from openpilot.selfdrive.ui.ui_state import ui_state
++from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
+ from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
+ from openpilot.system.ui.widgets import Widget
+ 
+@@ -21,6 +21,22 @@ STOCK_PATH_GRADIENT = Gradient(
+ )
+ 
+ 
++def _path_gradient(r: int, g: int, b: int, alpha: int) -> Gradient:
++  return Gradient(start=(0.0, 1.0), end=(0.0, 0.0), colors=[rl.Color(r, g, b, alpha), rl.Color(r, g, b, alpha), rl.Color(r, g, b, 20)], stops=[0.0, 0.35, 0.62])
++
++
++# the path matches the border: green with cruise and steering on, teal with steering only, grey when not steering
++PATH_GRADIENTS = {
++  UIStatus.ENGAGED: _path_gradient(46, 204, 113, 110),
++  UIStatus.LAT_ONLY: _path_gradient(0, 200, 200, 110),
++}
++IDLE_PATH_GRADIENT = _path_gradient(170, 178, 172, 60)
++
++# the driver's own lane stands out; the neighbouring lines and the road edges stay in the background
++LANE_LINE_MAX_ALPHA = (0.35, 0.85, 0.85, 0.35)
++ROAD_EDGE_MAX_ALPHA = 0.55
++
++
+ @dataclass
+ class ModelPoints:
+   raw_points: np.ndarray = field(default_factory=lambda: np.empty((0, 3), dtype=np.float32))
+@@ -35,7 +51,7 @@ class LeadVehicle:
+ 
+ 
+ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
+-  LANE_LINE_WIDTHS = (0.025, 0.025, 0.025, 0.025)
++  LANE_LINE_WIDTHS = (0.03, 0.05, 0.05, 0.03)
+   ROAD_EDGE_WIDTH = 0.025
+ 
+   def __init__(self):
+@@ -258,7 +274,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
+       if lane_line.projected_points.size == 0:
+         continue
+ 
+-      alpha = np.clip(self._lane_line_probs[i], 0.0, 0.7)
++      alpha = np.clip(self._lane_line_probs[i], 0.0, LANE_LINE_MAX_ALPHA[i])
+       color = rl.Color(255, 255, 255, int(alpha * 255))
+       draw_polygon(self._rect, lane_line.projected_points, color)
+ 
+@@ -266,8 +282,8 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
+       if road_edge.projected_points.size == 0:
+         continue
+ 
+-      alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, 1.0)
+-      color = rl.Color(255, 0, 0, int(alpha * 255))
++      alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, ROAD_EDGE_MAX_ALPHA)
++      color = rl.Color(255, 150, 120, int(alpha * 255))
+       draw_polygon(self._rect, road_edge.projected_points, color)
+ 
+   def _draw_path(self):
+@@ -279,7 +295,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
+       return
+ 
+     if not ui_state.has_longitudinal_control:
+-      draw_polygon(self._rect, self._path.projected_points, gradient=STOCK_PATH_GRADIENT)
++      draw_polygon(self._rect, self._path.projected_points, gradient=PATH_GRADIENTS.get(ui_state.status, IDLE_PATH_GRADIENT))
+     elif len(self._path_gradient.colors) > 1:
+       draw_polygon(self._rect, self._path.projected_points, gradient=self._path_gradient)
+     else:
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/edge_signals.py b/openpilot/selfdrive/ui/sunnypilot/onroad/edge_signals.py
+new file mode 100644
+index 0000000..916abe3
+--- /dev/null
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/edge_signals.py
+@@ -0,0 +1,95 @@
++"""
++Turn signals and blind spots at the edge of the screen they are about, large enough to catch out of the corner of an eye.
++
++  signal                    green chevrons, blinking
++  car in the blind spot     orange glow down that edge
++  signalling toward it      the glow turns red and the chevrons white
++
++Only polygons: the device UI renders in software, where a large texture is slow to blend, and a polygon's
++gradient costs about half of what draw_rectangle_gradient_h does.
++"""
++import time
++
++import numpy as np
++import raylib_nb as rl
++
++from openpilot.selfdrive.ui.ui_state import ui_state
++from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
++
++GREEN = (46, 204, 113)
++ORANGE = (255, 150, 0)
++RED = (235, 50, 45)
++WHITE = (255, 255, 255)
++
++GLOW_WIDTH = 180
++GLOW_ALPHA = 200
++
++BLINK_PERIOD = 0.75  # s, as upstream's signal icon
++BLINK_ON = 0.6       # fraction of the period at full brightness
++DIM_ALPHA = 60
++
++CENTER_Y = 0.6       # fraction of the height: below the AHEAD box, above the driver monitoring icon
++EDGE_MARGIN = 95     # from the screen edge to the tip of the outer chevron
++HALF_HEIGHT = 80
++DEPTH = 70           # from a chevron's tip back to its ends
++THICKNESS = 34       # measured along x
++SPACING = 66
++
++
++def chevron(tip_x: float, center_y: float, direction: int) -> np.ndarray:
++  """One chevron with its tip at tip_x, pointing left (-1) or right (1)"""
++  back = tip_x - direction * DEPTH
++  t = direction * THICKNESS
++  return np.array([(tip_x, center_y), (back, center_y - HALF_HEIGHT), (back - t, center_y - HALF_HEIGHT), (tip_x - t, center_y),
++                   (back - t, center_y + HALF_HEIGHT), (back, center_y + HALF_HEIGHT)], dtype=np.float32)
++
++
++class EdgeSignal:
++  def __init__(self, direction: int):
++    self._direction = direction
++    self._blinker = False
++    self._blindspot = False
++    self._blink_start = 0.0
++
++  def update(self, blinker: bool, blindspot: bool) -> None:
++    blinker = blinker and ui_state.turn_signals
++    if blinker and not self._blinker:
++      self._blink_start = time.monotonic()
++    self._blinker = blinker
++    self._blindspot = blindspot and ui_state.blindspot
++
++  def render(self, rect: rl.Rectangle) -> None:
++    left = self._direction < 0
++
++    if self._blindspot:
++      color = RED if self._blinker else ORANGE
++      edge = rect.x if left else rect.x + rect.width
++      inner = edge - self._direction * GLOW_WIDTH
++      points = np.array([(edge, rect.y), (inner, rect.y), (inner, rect.y + rect.height), (edge, rect.y + rect.height)], dtype=np.float32)
++      # along x, a gradient's first color is at its end
++      gradient = Gradient(start=((inner - rect.x) / rect.width, 0.0), end=((edge - rect.x) / rect.width, 0.0),
++                          colors=[rl.Color(*color, GLOW_ALPHA), rl.Color(*color, 0)], stops=[0.0, 1.0])
++      draw_polygon(rect, points, gradient=gradient)
++
++    if self._blinker:
++      phase = (time.monotonic() - self._blink_start) % BLINK_PERIOD / BLINK_PERIOD
++      color = rl.Color(*(WHITE if self._blindspot else GREEN), 255 if phase < BLINK_ON else DIM_ALPHA)
++      edge = rect.x + EDGE_MARGIN if left else rect.x + rect.width - EDGE_MARGIN
++      center_y = rect.y + rect.height * CENTER_Y
++      for i in range(2):
++        draw_polygon(rect, chevron(edge - self._direction * i * SPACING, center_y, self._direction), color)
++
++
++class EdgeSignals:
++  def __init__(self):
++    self._left = EdgeSignal(-1)
++    self._right = EdgeSignal(1)
++
++  def update(self) -> None:
++    CS = ui_state.sm['carState']
++    self._left.update(CS.leftBlinker, CS.leftBlindspot)
++    self._right.update(CS.rightBlinker, CS.rightBlindspot)
++
++  def render(self, rect: rl.Rectangle) -> None:
++    self._left.render(rect)
++    self._right.render(rect)
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py b/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
+index 8a47774..bd68de4 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
+@@ -10,13 +10,13 @@ from openpilot.common.constants import CV
+ from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
+ from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import car_owns_set_speed, set_speed_kph
+ from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiRenderer, DeveloperUiState, get_bottom_dev_ui_offset
++from openpilot.selfdrive.ui.sunnypilot.onroad.edge_signals import EdgeSignals
+ from openpilot.selfdrive.ui.sunnypilot.onroad.map_panel import MapPanelRenderer
+ from openpilot.selfdrive.ui.sunnypilot.onroad.reckless_border import RecklessBorderRenderer
+ from openpilot.selfdrive.ui.sunnypilot.onroad.road_name import RoadNameRenderer
+ from openpilot.selfdrive.ui.sunnypilot.onroad.rocket_fuel import RocketFuel
+ from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit import SpeedLimitRenderer
+ from openpilot.selfdrive.ui.sunnypilot.onroad.smart_cruise_control import SmartCruiseControlRenderer
+-from openpilot.selfdrive.ui.sunnypilot.onroad.turn_signal import TurnSignalController
+ from openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts import CircularAlertsRenderer
+ from openpilot.selfdrive.ui.sunnypilot.onroad.speed_renderer import SpeedRenderer
+ from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
+@@ -38,7 +38,7 @@ class HudRendererSP(HudRenderer):
+     self.rocket_fuel = RocketFuel()
+     self.speed_limit_renderer = SpeedLimitRenderer()
+     self.smart_cruise_control_renderer = SmartCruiseControlRenderer()
+-    self.turn_signal_controller = TurnSignalController()
++    self.edge_signals = EdgeSignals()
+     self.circular_alerts_renderer = CircularAlertsRenderer()
+     self.speed_renderer = SpeedRenderer()
+     self._torque_bar = TorqueBar(scale=3.0, always=True)
+@@ -69,7 +69,7 @@ class HudRendererSP(HudRenderer):
+     self.reckless_border.update()
+     self.speed_limit_renderer.update()
+     self.smart_cruise_control_renderer.update()
+-    self.turn_signal_controller.update()
++    self.edge_signals.update()
+     self.circular_alerts_renderer.update()
+     self.speed_renderer.update()
+ 
+@@ -89,6 +89,8 @@ class HudRendererSP(HudRenderer):
+     long_plan_sp = ui_state.sm['longitudinalPlanSP']
+     long_override = ui_state.sm['carControl'].cruiseControl.override
+     self._get_icbm_status()
++    if not self.is_cruise_set:
++      return  # nothing to show; the speed limit sign moves into this spot
+ 
+     set_speed_width = UI_CONFIG.set_speed_width_metric if ui_state.is_metric else UI_CONFIG.set_speed_width_imperial
+     x = rect.x + 60 + (UI_CONFIG.set_speed_width_imperial - set_speed_width) // 2
+@@ -155,7 +157,7 @@ class HudRendererSP(HudRenderer):
+     self.road_name_renderer.render(rect)
+     self.speed_limit_renderer.render(rect)
+     self.smart_cruise_control_renderer.render(rect)
+-    self.turn_signal_controller.render(rect)
++    self.edge_signals.render(rect)
+     self.circular_alerts_renderer.render(rect)
+     self.rocket_fuel.render(rect, ui_state.sm)
+     self.reckless_border.render(rect)
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/road_name.py b/openpilot/selfdrive/ui/sunnypilot/onroad/road_name.py
+index fa2f418..a901c05 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/onroad/road_name.py
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/road_name.py
+@@ -6,11 +6,20 @@ See the LICENSE.md file in the root directory for more details.
+ """
+ import raylib_nb as rl
+ 
++from openpilot.cereal import log
++from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import get_bottom_dev_ui_offset
+ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.system.ui.lib.application import gui_app, FontWeight
+ from openpilot.system.ui.lib.text_measure import measure_text_cached
+ from openpilot.system.ui.widgets import Widget
+ 
++FONT_SIZE = 44
++PILL_HEIGHT = 64
++PILL_PADDING = 70
++BOTTOM_MARGIN = 28
++TORQUE_BAR_HEIGHT = 110
++MAX_WIDTH = 0.45  # of the screen: clear of the driver monitoring icon and the map panel
++
+ 
+ class RoadNameRenderer(Widget):
+   def __init__(self):
+@@ -33,24 +42,20 @@ class RoadNameRenderer(Widget):
+   def _render(self, rect: rl.Rectangle):
+     if not self.road_name or not ui_state.road_name_toggle:
+       return
++    if ui_state.sm['selfdriveState'].alertSize != log.SelfdriveState.AlertSize.none:
++      return  # alerts use this space
+ 
+     text = self.road_name
+-    text_size = measure_text_cached(self.font_demi, text, 46)
+-
+-    padding = 40
+-    rect_width = max(200, min(text_size.x + padding, rect.width - 40))
+-
+-    road_rect = rl.Rectangle(rect.x + rect.width / 2 - rect_width / 2, rect.y - 4, rect_width, 60)
+-
+-    rl.draw_rectangle_rounded(road_rect, 0.2, 10, rl.Color(0, 0, 0, 120))
+-
+-    max_text_width = road_rect.width - 20
+-    if text_size.x > max_text_width:
+-      while text_size.x > max_text_width and len(text) > 3:
+-        text = text[:-1]
+-        text_size = measure_text_cached(self.font_demi, text + "...", 46)
+-      text = text + "..."
+-
+-    sz = measure_text_cached(self.font_demi, text, 46)
+-    origin = rl.Vector2(road_rect.x + road_rect.width / 2 - sz.x / 2, road_rect.y + road_rect.height / 2 - sz.y / 2)
+-    rl.draw_text_ex(self.font_demi, text, origin, 46, 0, rl.Color(255, 255, 255, 200))
++    size = measure_text_cached(self.font_demi, text, FONT_SIZE)
++    max_text_width = rect.width * MAX_WIDTH - PILL_PADDING
++    while size.x > max_text_width and len(text) > 4:
++      text = text.removesuffix("...")[:-1].rstrip() + "..."
++      size = measure_text_cached(self.font_demi, text, FONT_SIZE)
++
++    width = size.x + PILL_PADDING
++    bottom = rect.y + rect.height - BOTTOM_MARGIN - get_bottom_dev_ui_offset() - (TORQUE_BAR_HEIGHT if ui_state.torque_bar else 0)
++    pill = rl.Rectangle(rect.x + rect.width / 2 - width / 2, bottom - PILL_HEIGHT, width, PILL_HEIGHT)
++    rl.draw_rectangle_rounded(pill, 1.0, 10, rl.Color(0, 0, 0, 150))
++
++    origin = rl.Vector2(pill.x + pill.width / 2 - size.x / 2, pill.y + pill.height / 2 - size.y / 2)
++    rl.draw_text_ex(self.font_demi, text, origin, FONT_SIZE, 0, rl.Color(255, 255, 255, 225))
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py b/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
+index dd2b273..2ecd6be 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
+@@ -27,6 +27,8 @@ METER_TO_FOOT = 3.28084
+ METER_TO_MILE = 0.000621371
+ AHEAD_THRESHOLD = 5
+ SET_SPEED_NA = 255
++OFFSET_PILL_HEIGHT = 52
++OFFSET_PILL_GAP = 12
+ KM_TO_MILE = 0.621371
+ 
+ AssistState = custom.LongitudinalPlanSP.SpeedLimit.AssistState
+@@ -194,7 +196,8 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+ 
+   def _render(self, rect: rl.Rectangle):
+     width = UI_CONFIG.set_speed_width_metric if ui_state.is_metric else UI_CONFIG.set_speed_width_imperial
+-    x = rect.x + 60 + width + 30 - 6
++    # the MAX box is only drawn when a set speed exists; otherwise the sign takes its place
++    x = rect.x + 60 + (width + 30 - 6 if self.is_cruise_set else 0)
+     y = rect.y + 45 - 6
+ 
+     sign_rect = rl.Rectangle(x, y, width, UI_CONFIG.set_speed_height + 6 * 2)
+@@ -219,11 +222,6 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+     is_overspeed = has_limit and round(self.speed_limit_final_last) < round(self.speed)
+ 
+     limit_str = str(round(self.speed_limit_last)) if has_limit else "---"
+-    sub_text = ""
+-    if self.speed_limit_offset != 0:
+-      sign = "" if self.speed_limit_offset > 0 else "-"
+-      sub_text = f"{sign}{round(abs(self.speed_limit_offset))}"
+-
+     txt_color = Colors.BLACK
+     if speed_limit_warning_enabled and is_overspeed:
+       txt_color = Colors.RED
+@@ -231,9 +229,19 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+       txt_color = Colors.GREY
+ 
+     if ui_state.is_metric:
+-      self._render_vienna(rect, limit_str, sub_text, txt_color, has_limit, alpha)
++      self._render_vienna(rect, limit_str, txt_color, alpha)
+     else:
+-      self._render_mutcd(rect, limit_str, sub_text, txt_color, has_limit, alpha)
++      self._render_mutcd(rect, limit_str, txt_color, alpha)
++
++    if has_limit and self.speed_limit_offset != 0:
++      self._draw_offset_pill(rect, alpha)
++
++  def _draw_offset_pill(self, sign_rect, alpha):
++    """The limit plus the driver's offset: the speed the assist aims for"""
++    text = tr("up to {}").format(round(self.speed_limit_final_last))
++    pill = rl.Rectangle(sign_rect.x, sign_rect.y + sign_rect.height + OFFSET_PILL_GAP, sign_rect.width, OFFSET_PILL_HEIGHT)
++    rl.draw_rectangle_rounded(pill, 1.0, 10, rl.fade(Colors.BLACK, 0.65 * alpha))
++    self._draw_text_centered(self.font_demi, text, 34, rl.Vector2(pill.x + pill.width / 2, pill.y + pill.height / 2), rl.fade(Colors.WHITE, alpha))
+ 
+   def _draw_pre_active_arrow(self, sign_rect):
+     _, txt_icon, icon_alpha, _, _ = SpeedLimitAlertRenderer.speed_limit_pre_active_icon_helper(self)
+@@ -249,14 +257,12 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+     color = rl.Color(255, 255, 255, int(icon_alpha))
+     rl.draw_texture_ex(txt_icon, rl.Vector2(arrow_x, arrow_y), 0.0, 1.0, color)
+ 
+-  def _render_vienna(self, rect, val, sub, color, has_limit, alpha=1.0):
++  def _render_vienna(self, rect, val, color, alpha=1.0):
+     center = rl.Vector2(rect.x + rect.width / 2, rect.y + rect.height / 2)
+     radius = (rect.width + 18) / 2
+ 
+     white = rl.fade(Colors.WHITE, alpha)
+     red = rl.fade(Colors.RED, alpha)
+-    black = rl.fade(Colors.BLACK, alpha)
+-    dark_grey = rl.fade(Colors.DARK_GREY, alpha)
+     text_color = rl.fade(color, alpha)
+ 
+     rl.draw_circle_v(center, radius, white)
+@@ -265,20 +271,9 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+     font_size = 70 if len(val) >= 3 else 85
+     self._draw_text_centered(self.font_bold, val, font_size, center, text_color)
+ 
+-    if sub and has_limit:
+-      s_radius = radius * 0.4
+-      s_center = rl.Vector2(rect.x + rect.width - s_radius / 2, rect.y + s_radius / 2)
+-
+-      rl.draw_circle_v(s_center, s_radius, black)
+-      rl.draw_ring(s_center, s_radius - 3, s_radius, 0, 360, 36, dark_grey)
+-
+-      font_scale = 0.5 if len(sub) < 3 else 0.45
+-      self._draw_text_centered(self.font_bold, sub, int(s_radius * 2 * font_scale), s_center, white)
+-
+-  def _render_mutcd(self, rect, val, sub, color, has_limit, alpha=1.0):
++  def _render_mutcd(self, rect, val, color, alpha=1.0):
+     white = rl.fade(Colors.WHITE, alpha)
+     black = rl.fade(Colors.BLACK, alpha)
+-    dark_grey = rl.fade(Colors.DARK_GREY, alpha)
+     text_color = rl.fade(color, alpha)
+ 
+     rl.draw_rectangle_rounded(rect, 0.35, 10, white)
+@@ -294,17 +289,6 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+     self._draw_text_centered(self.font_demi, "LIMIT", 40, rl.Vector2(rect.x + rect.width / 2, rect.y + 80), black)
+     self._draw_text_centered(self.font_bold, val, 90, rl.Vector2(rect.x + rect.width / 2, rect.y + 150), text_color)
+ 
+-    if sub and has_limit:
+-      box_sz = rect.width * 0.3
+-      overlap = box_sz * 0.2
+-      s_rect = rl.Rectangle(rect.x + rect.width - box_sz / 1.5 + overlap, rect.y - box_sz / 1.25 + overlap, box_sz, box_sz)
+-
+-      rl.draw_rectangle_rounded(s_rect, 0.35, 10, black)
+-      rl.draw_rectangle_rounded_lines_ex(s_rect, 0.35, 10, 6, dark_grey)
+-
+-      f_scale = 0.6 if len(sub) < 3 else 0.475
+-      self._draw_text_centered(self.font_bold, sub, int(box_sz * f_scale), rl.Vector2(s_rect.x + box_sz / 2, s_rect.y + box_sz / 2), white)
+-
+   def _draw_ahead_info(self, sign_rect):
+     source_is_map = self.speed_limit_source == SpeedLimitSource.map
+     valid = self.speed_limit_ahead_valid and self.speed_limit_ahead > 0 and self.speed_limit_ahead != self.speed_limit
+@@ -312,7 +296,8 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+     if not (valid and source_is_map):
+       return
+ 
+-    rect = rl.Rectangle(sign_rect.x + (sign_rect.width - 170) / 2, sign_rect.y + sign_rect.height + 10, 170, 160)
++    pill_space = OFFSET_PILL_GAP + OFFSET_PILL_HEIGHT if self.speed_limit_offset != 0 else 0
++    rect = rl.Rectangle(sign_rect.x + (sign_rect.width - 170) / 2, sign_rect.y + sign_rect.height + 10 + pill_space, 170, 160)
+     rl.draw_rectangle_rounded(rect, 0.35, 10, Colors.SUB_BG)
+     rl.draw_rectangle_rounded_lines_ex(rect, 0.35, 10, 3, Colors.MUTCD_LINES)
+ 
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/speed_renderer.py b/openpilot/selfdrive/ui/sunnypilot/onroad/speed_renderer.py
+index 9b20b4a..ffd67a5 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/onroad/speed_renderer.py
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/speed_renderer.py
+@@ -11,7 +11,12 @@ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.system.ui.lib.application import gui_app, FontWeight
+ from openpilot.system.ui.lib.multilang import tr
+ from openpilot.system.ui.lib.text_measure import measure_text_cached
+-from openpilot.selfdrive.ui.onroad.hud_renderer import FONT_SIZES, COLORS
++from openpilot.selfdrive.ui.onroad.hud_renderer import COLORS
++
++SPEED_FONT_SIZE = 200
++SPEED_CENTER_Y = 112
++UNIT_FONT_SIZE = 44
++UNIT_CENTER_Y = 222
+ 
+ 
+ class SpeedRenderer:
+@@ -36,11 +41,11 @@ class SpeedRenderer:
+ 
+     # Draw current speed and unit
+     speed_text = str(round(self.speed))
+-    speed_text_size = measure_text_cached(self._font_bold, speed_text, FONT_SIZES.current_speed)
+-    speed_pos = rl.Vector2(rect.x + rect.width / 2 - speed_text_size.x / 2, 180 - speed_text_size.y / 2)
+-    rl.draw_text_ex(self._font_bold, speed_text, speed_pos, FONT_SIZES.current_speed, 0, COLORS.WHITE)
++    speed_text_size = measure_text_cached(self._font_bold, speed_text, SPEED_FONT_SIZE)
++    speed_pos = rl.Vector2(rect.x + rect.width / 2 - speed_text_size.x / 2, rect.y + SPEED_CENTER_Y - speed_text_size.y / 2)
++    rl.draw_text_ex(self._font_bold, speed_text, speed_pos, SPEED_FONT_SIZE, 0, COLORS.WHITE)
+ 
+     unit_text = tr("km/h") if ui_state.is_metric else tr("mph")
+-    unit_text_size = measure_text_cached(self._font_medium, unit_text, FONT_SIZES.speed_unit)
+-    unit_pos = rl.Vector2(rect.x + rect.width / 2 - unit_text_size.x / 2, 290 - unit_text_size.y / 2)
+-    rl.draw_text_ex(self._font_medium, unit_text, unit_pos, FONT_SIZES.speed_unit, 0, COLORS.WHITE_TRANSLUCENT)
++    unit_text_size = measure_text_cached(self._font_medium, unit_text, UNIT_FONT_SIZE)
++    unit_pos = rl.Vector2(rect.x + rect.width / 2 - unit_text_size.x / 2, rect.y + UNIT_CENTER_Y - unit_text_size.y / 2)
++    rl.draw_text_ex(self._font_medium, unit_text, unit_pos, UNIT_FONT_SIZE, 0, COLORS.WHITE_TRANSLUCENT)

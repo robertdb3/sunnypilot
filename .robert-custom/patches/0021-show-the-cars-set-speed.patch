@@ -1,0 +1,202 @@
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/car_set_speed.py b/openpilot/selfdrive/ui/sunnypilot/onroad/car_set_speed.py
+new file mode 100644
+index 0000000..c687936
+--- /dev/null
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/car_set_speed.py
+@@ -0,0 +1,68 @@
++"""
++What the onroad screen shows as the cruise set speed when the car, not openpilot, owns it.
++
++Preglobal Subarus publish no cruise button events. openpilot normally follows those to keep its own copy
++of the set speed (carState.vCruiseCluster), so with the button manager on, that copy freezes the moment
++cruise engages: at "unset" (255) the first time, or at whatever the set speed was before. Everything drawn
++from it is then wrong, including the arrow that compares it with the speed limit.
++
++The dash reports the real set speed on every frame, so use that. No raylib and no ui_state in here: the
++fork's build tests this file without a screen.
++"""
++SET_SPEED_NA = 255
++MS_TO_KPH = 3.6
++
++HOLD_TIME = 1.5     # s the arrow stays after the set speed last moved
++REQUEST_TIME = 1.0  # s a button request still explains a set speed change, which reaches the dash later
++
++
++def car_owns_set_speed(CP, CP_SP) -> bool:
++  """True when the car keeps the set speed and openpilot can't see the presses that change it"""
++  if CP is None or CP_SP is None:
++    return False
++  return CP.brand == "subaru" and CP.pcmCruise and not CP_SP.pcmCruiseSpeed
++
++
++def set_speed_kph(CS, CP, CP_SP) -> float:
++  """The set speed to display. SET_SPEED_NA when there is none"""
++  if not car_owns_set_speed(CP, CP_SP):
++    return CS.vCruiseCluster
++  speed = CS.cruiseState.speedCluster if CS.cruiseState.available else 0.0
++  return speed * MS_TO_KPH if speed > 0 else SET_SPEED_NA
++
++
++class SetSpeedMotion:
++  """Which way the button manager is moving the set speed: 1 up, -1 down, 0 not moving.
++
++  Taken from the moves themselves, not from the request. The request can stay on for as long as the set
++  speed is off target, e.g. at 65 with a 63 target, which 5 mph steps can never land on.
++  """
++
++  def __init__(self):
++    self._reset()
++
++  def _reset(self) -> None:
++    self._last_speed: int | None = None
++    self._requested_at = {1: -1e9, -1: -1e9}
++    self._moved_at = -1e9
++    self._direction = 0
++
++  def update(self, enabled: bool, set_speed: int, requested: int, now: float) -> int:
++    if not enabled or set_speed <= 0:
++      self._reset()
++      return 0
++
++    if requested:
++      self._requested_at[requested] = now
++
++    if self._last_speed is not None and set_speed != self._last_speed:
++      direction = 1 if set_speed > self._last_speed else -1
++      if now - self._requested_at[direction] <= REQUEST_TIME:
++        self._direction, self._moved_at = direction, now
++      else:
++        self._direction = 0  # the driver's own press: nothing to announce
++    self._last_speed = set_speed
++
++    if now - self._moved_at > HOLD_TIME:
++      self._direction = 0
++    return self._direction
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py b/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
+index 78a7d58..8a47774 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py
+@@ -8,6 +8,7 @@ import raylib_nb as rl
+ 
+ from openpilot.common.constants import CV
+ from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
++from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import car_owns_set_speed, set_speed_kph
+ from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiRenderer, DeveloperUiState, get_bottom_dev_ui_offset
+ from openpilot.selfdrive.ui.sunnypilot.onroad.map_panel import MapPanelRenderer
+ from openpilot.selfdrive.ui.sunnypilot.onroad.reckless_border import RecklessBorderRenderer
+@@ -19,7 +20,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.turn_signal import TurnSignalContr
+ from openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts import CircularAlertsRenderer
+ from openpilot.selfdrive.ui.sunnypilot.onroad.speed_renderer import SpeedRenderer
+ from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
+-from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer, UI_CONFIG, FONT_SIZES, COLORS, CRUISE_DISABLED_CHAR
++from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer, UI_CONFIG, FONT_SIZES, COLORS, CRUISE_DISABLED_CHAR, KM_TO_MILE, SET_SPEED_NA
+ from openpilot.system.ui.lib.application import gui_app
+ from openpilot.system.ui.lib.multilang import tr
+ from openpilot.system.ui.lib.text_measure import measure_text_cached
+@@ -58,6 +59,11 @@ class HudRendererSP(HudRenderer):
+     self.speed_cluster = ui_state.sm['carState'].cruiseState.speedCluster * self.speed_conv
+ 
+     super()._update_state()
++    if car_owns_set_speed(ui_state.CP, ui_state.CP_SP):
++      self.set_speed = set_speed_kph(ui_state.sm['carState'], ui_state.CP, ui_state.CP_SP)
++      self.is_cruise_set = 0 < self.set_speed < SET_SPEED_NA
++      if self.is_cruise_set and not ui_state.is_metric:
++        self.set_speed *= KM_TO_MILE
+     self.map_panel_renderer.update()
+     self.road_name_renderer.update()
+     self.reckless_border.update()
+@@ -68,7 +74,8 @@ class HudRendererSP(HudRenderer):
+     self.speed_renderer.update()
+ 
+   def _get_icbm_status(self):
+-    if not self.pcm_cruise_speed and ui_state.sm['carControl'].enabled:
++    # when the car owns the set speed, the big number already is the car's
++    if not self.pcm_cruise_speed and not car_owns_set_speed(ui_state.CP, ui_state.CP_SP) and ui_state.sm['carControl'].enabled:
+       if round(self.set_speed) != round(self.speed_cluster):
+         self.icbm_active_counter = 3 * gui_app.target_fps  # 3 seconds usually
+       elif self.icbm_active_counter > 0:
+diff --git a/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py b/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
+index ed92602..dd2b273 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
++++ b/openpilot/selfdrive/ui/sunnypilot/onroad/speed_limit.py
+@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
+ See the LICENSE.md file in the root directory for more details.
+ """
+ 
++import time
+ from dataclasses import dataclass
+ from enum import StrEnum
+ import raylib_nb as rl
+@@ -12,6 +13,7 @@ import raylib_nb as rl
+ from openpilot.cereal import custom
+ from openpilot.common.constants import CV
+ from openpilot.selfdrive.ui.onroad.hud_renderer import UI_CONFIG
++from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import SetSpeedMotion, car_owns_set_speed, set_speed_kph
+ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
+ from openpilot.common.hardware import HARDWARE
+@@ -113,6 +115,9 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+     self.is_cruise_set: bool = False
+     self.is_cruise_available: bool = True
+     self.set_speed: float = SET_SPEED_NA
++    self.car_owns_set_speed: bool = False
++    self._set_speed_motion = SetSpeedMotion()
++    self.set_speed_direction: int = 0
+     self.speed: float = 0.0
+     self.v_ego_cluster_seen: bool = False
+ 
+@@ -166,6 +171,12 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+     self.set_speed = (
+       controls_state.deprecated.vCruise if v_cruise_cluster == 0.0 else v_cruise_cluster
+     )
++    self.car_owns_set_speed = car_owns_set_speed(ui_state.CP, ui_state.CP_SP)
++    if self.car_owns_set_speed:
++      self.set_speed = set_speed_kph(car_state, ui_state.CP, ui_state.CP_SP)
++      send_button = str(sm["selfdriveStateSP"].intelligentCruiseButtonManagement.sendButton)
++      self.set_speed_direction = self._set_speed_motion.update(car_state.cruiseState.enabled, round(car_state.cruiseState.speedCluster * self.speed_conv),
++                                                               {"increase": 1, "decrease": -1}.get(send_button, 0), time.monotonic())
+     self.is_cruise_set = 0 < self.set_speed < SET_SPEED_NA
+     self.is_cruise_available = self.set_speed != -1
+ 
+@@ -188,11 +199,16 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+ 
+     sign_rect = rl.Rectangle(x, y, width, UI_CONFIG.set_speed_height + 6 * 2)
+ 
+-    alpha = self._pre_active_fade.alpha
++    # flashing asks for a +/- press to confirm the new limit, which openpilot can't see on such a car
++    alpha = 1.0 if self.car_owns_set_speed else self._pre_active_fade.alpha
+ 
+     if ui_state.speed_limit_mode != SpeedLimitMode.off:
+       self._draw_sign_main(sign_rect, alpha)
+-      if self.speed_limit_assist_state == AssistState.preActive:
++      if self.car_owns_set_speed:
++        if self.set_speed_direction:
++          self._draw_arrow(sign_rect, self.arrow_up if self.set_speed_direction > 0 else self.arrow_down, 255)
++        self._draw_ahead_info(sign_rect)
++      elif self.speed_limit_assist_state == AssistState.preActive:
+         self._draw_pre_active_arrow(sign_rect)
+       else:
+         self._draw_ahead_info(sign_rect)
+@@ -222,12 +238,16 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
+   def _draw_pre_active_arrow(self, sign_rect):
+     _, txt_icon, icon_alpha, _, _ = SpeedLimitAlertRenderer.speed_limit_pre_active_icon_helper(self)
+     if icon_alpha > 0 and txt_icon != self.arrow_blank:
+-      sign_margin = 12
+-      arrow_spacing = int(sign_margin * 1.4)
+-      arrow_x = sign_rect.x + sign_rect.width + arrow_spacing
+-      arrow_y = sign_rect.y + (sign_rect.height - txt_icon.height) / 2
+-      color = rl.Color(255, 255, 255, int(icon_alpha))
+-      rl.draw_texture_ex(txt_icon, rl.Vector2(arrow_x, arrow_y), 0.0, 1.0, color)
++      self._draw_arrow(sign_rect, txt_icon, icon_alpha)
++
++  @staticmethod
++  def _draw_arrow(sign_rect, txt_icon, icon_alpha):
++    sign_margin = 12
++    arrow_spacing = int(sign_margin * 1.4)
++    arrow_x = sign_rect.x + sign_rect.width + arrow_spacing
++    arrow_y = sign_rect.y + (sign_rect.height - txt_icon.height) / 2
++    color = rl.Color(255, 255, 255, int(icon_alpha))
++    rl.draw_texture_ex(txt_icon, rl.Vector2(arrow_x, arrow_y), 0.0, 1.0, color)
+ 
+   def _render_vienna(self, rect, val, sub, color, has_limit, alpha=1.0):
+     center = rl.Vector2(rect.x + rect.width / 2, rect.y + rect.height / 2)

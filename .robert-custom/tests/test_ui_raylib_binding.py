@@ -42,7 +42,8 @@ class TestUiRaylibBinding(unittest.TestCase):
     self.assertEqual(offenders, [], "these draw into a raylib whose window is never opened")
 
   def test_custom_ui_files_use_raylib_nb(self):
-    for rel in ("selfdrive/ui/sunnypilot/onroad/map_panel.py", "selfdrive/ui/sunnypilot/onroad/reckless_border.py"):
+    for rel in ("selfdrive/ui/sunnypilot/onroad/map_panel.py", "selfdrive/ui/sunnypilot/onroad/reckless_border.py",
+                "selfdrive/ui/sunnypilot/onroad/edge_signals.py"):
       self.assertIn("raylib_nb", imported_modules(ROOT / rel), rel)
 
 
