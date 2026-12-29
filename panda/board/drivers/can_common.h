@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_DRIVERS_CAN_COMMON_H
+#define BOARD_DRIVERS_CAN_COMMON_H
 
 #include "board/drivers/drivers.h"
 #include "opendbc/safety/ignition.h"
@@ -19,10 +20,15 @@ bool can_loopback = false;
   extern can_ring can_##x; \
   can_ring can_##x = { .w_ptr = 0, .r_ptr = 0, .fifo_size = (size), .elems = (CANPacket_t *)&(elems_##x) };
 
-#define CAN_RX_BUFFER_SIZE 4096U
+#ifdef STM32F4
+  // CANPacket_t is 72 bytes, 4096 of them don't fit in 320K of RAM
+  #define CAN_RX_BUFFER_SIZE 1536U
+#else
+  #define CAN_RX_BUFFER_SIZE 4096U
+#endif
 #define CAN_TX_BUFFER_SIZE 416U
 
-#ifdef STM32H7
+#if defined(STM32H7) || defined(STM32F4)
 // ITCM RAM and DTCM RAM are the fastest for Cortex-M7 core access
 __attribute__((section(".axisram"))) can_buffer(rx_q, CAN_RX_BUFFER_SIZE)
 __attribute__((section(".itcmram"))) can_buffer(tx1_q, CAN_TX_BUFFER_SIZE)
@@ -159,7 +165,13 @@ bool can_check_checksum(CANPacket_t *packet) {
 }
 
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
-  if (skip_tx_hook || safety_tx_hook(to_push) != 0) {
+  bool tx_allowed = skip_tx_hook;
+  if (!tx_allowed) {
+    mpu_safety_open();
+    tx_allowed = safety_tx_hook(to_push) != 0;
+    mpu_safety_close();
+  }
+  if (tx_allowed) {
     if (bus_number < PANDA_CAN_CNT) {
       // add CAN packet to send queue
       tx_buffer_overflow += can_push(can_queues[bus_number], to_push) ? 0U : 1U;
@@ -185,3 +197,5 @@ bool is_speed_valid(uint32_t speed, const uint32_t *all_speeds, uint8_t len) {
   }
   return ret;
 }
+
+#endif  // BOARD_DRIVERS_CAN_COMMON_H

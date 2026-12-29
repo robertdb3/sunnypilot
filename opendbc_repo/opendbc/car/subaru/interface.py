@@ -3,6 +3,7 @@ from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.subaru.carcontroller import CarController
 from opendbc.car.subaru.carstate import CarState
+from opendbc.car.subaru.longitudinal import get_long_tune
 from opendbc.car.subaru.values import CAR, GLOBAL_ES_ADDR, SubaruFlags, SubaruSafetyFlags
 
 
@@ -26,10 +27,12 @@ class CarInterface(CarInterfaceBase):
       ret.flags |= SubaruFlags.SEND_INFOTAINMENT.value
 
     if ret.flags & SubaruFlags.PREGLOBAL:
-      ret.enableBsm = 0x25c in fingerprint[0]
+      if 0x25c in fingerprint[0]:
+        ret.flags |= SubaruFlags.HAS_BSM.value
       ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.subaruPreglobal)]
     else:
-      ret.enableBsm = 0x228 in fingerprint[0]
+      if 0x228 in fingerprint[0]:
+        ret.flags |= SubaruFlags.HAS_BSM.value
       ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.subaru)]
       if ret.flags & SubaruFlags.GLOBAL_GEN2:
         ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.GEN2.value
@@ -87,10 +90,15 @@ class CarInterface(CarInterfaceBase):
     else:
       raise ValueError(f"unknown car: {candidate}")
 
-    # TODO: the longitudinal limits need to be speed-dependent, so alpha long is disabled for now
-    # revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689
-    ret.alphaLongitudinalAvailable = False
+    # TODO: the longitudinal limits need to be speed-dependent, so alpha long is disabled for the cars without a tune
+    # https://github.com/commaai/opendbc/pull/3689
+    long_tune = get_long_tune(candidate, car_fw)
+    ret.alphaLongitudinalAvailable = long_tune is not None
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
+    if long_tune is not None and ret.openpilotLongitudinalControl:
+      ret.carFw = car_fw  # the controller picks the engine's tune with it
+      ret.longitudinalActuatorDelay = long_tune.actuator_delay
+      ret.longitudinalTuning.kiBP, ret.longitudinalTuning.kiV = long_tune.ki
 
     if ret.flags & SubaruFlags.GLOBAL_GEN2 and ret.openpilotLongitudinalControl:
       ret.flags |= SubaruFlags.DISABLE_EYESIGHT.value

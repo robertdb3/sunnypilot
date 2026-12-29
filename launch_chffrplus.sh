@@ -12,29 +12,21 @@ function agnos_init {
   # set success flag for current boot slot
   sudo abctl --set_success
 
-  # TODO: do this without udev in AGNOS
-  # udev does this, but sometimes we startup faster
-  sudo chgrp gpu /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
-  sudo chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
-
-  # Same for sound: 99-gpio.rules backs udev up for ~40-50s after boot, and until it reaches
-  # the sound card micd/soundd can't open /dev/snd. Nothing orders us after sound.service, so
-  # wait briefly for the card. ALSA registers controlC0 after the card's PCM nodes.
-  for _ in {1..100}; do
-    [ -e /dev/snd/controlC0 ] && break
-    sleep 0.1
-  done
-  sudo find /dev/snd -maxdepth 1 -type c -exec chgrp audio {} + -exec chmod 660 {} +
-
   # Check if AGNOS update is required
   if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
     AGNOS_PY="$DIR/openpilot/common/hardware/comma/agnos.py"
     MANIFEST="$DIR/openpilot/system/hardware/comma/agnos.json"
+    if grep -q "comma tici" /sys/firmware/devicetree/base/model; then
+      TICI=1
+      MANIFEST="$DIR/openpilot/common/hardware/comma/agnos_tici.json"
+    fi
     if "$AGNOS_PY" --verify "$MANIFEST"; then
       sudo reboot
     fi
     while true; do
       "$DIR/openpilot/common/hardware/comma/updater" "$AGNOS_PY" "$MANIFEST"
+      # the updater doesn't run on the comma three's AGNOS 12
+      [ -n "$TICI" ] && "$AGNOS_PY" --swap "$MANIFEST" && sudo reboot
     done
   fi
 }
@@ -65,6 +57,8 @@ function launch {
           mv "$DIR" /data/safe_staging/old_openpilot
           mv "${STAGING_ROOT}/finalized" "$DIR"
           cd "$DIR"
+          # releases before the openpilot/ move can't swap AGNOS on newer AGNOS, use ours
+          [ ! -L system/hardware/tici/agnos.json ] && /data/safe_staging/old_openpilot/openpilot/common/hardware/comma/agnos.py --verify system/hardware/tici/agnos.json && sudo reboot
 
           echo "Restarting launch script ${LAUNCHER_LOCATION}"
           unset AGNOS_VERSION

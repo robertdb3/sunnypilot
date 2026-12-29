@@ -1,11 +1,11 @@
 {
-  "customization_sha256": "863f927c7e1b08612f5cabc337391fab2f877607604a0f90bfc8c17f2f7ec990",
-  "generated_at": "2026-10-16T00:38:59+00:00",
+  "customization_sha256": "49e569660ef5dbe12df5e4dc14fac1e9ae1e695a872b930059217050c763863f",
+  "generated_at": "2026-12-29T04:56:21+00:00",
   "release_policy": "manual promotion from custompilot-staging to custompilot-stable",
   "schema": 1,
   "upstream": {
     "branch": "staging",
-    "commit": "65feb2b6d8f4bc4463c3c84582bcf6ccdf75d534",
+    "commit": "ec1e0defdefc1c125822d5864a68360abe0c0e87",
     "repository": "https://github.com/sunnypilot/sunnypilot"
   }
 }

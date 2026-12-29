@@ -20,6 +20,9 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
 
     self.angle_rate_calulator = CanSignalRateCalculator(50)
 
+    # this update's messages from the car that openpilot relays to the camera
+    self.relay_msgs: dict[str, list[dict[str, float]]] = {"Brake_Type": [], "Throttle": []}
+
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -58,7 +61,7 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, cp.vl["Dashlights"]["LEFT_BLINKER"],
                                                                       cp.vl["Dashlights"]["RIGHT_BLINKER"])
 
-    if self.CP.enableBsm:
+    if self.CP.flags & SubaruFlags.HAS_BSM:
       ret.leftBlindspot = (cp.vl["BSD_RCTA"]["L_ADJACENT"] == 1) or (cp.vl["BSD_RCTA"]["L_APPROACHING"] == 1)
       ret.rightBlindspot = (cp.vl["BSD_RCTA"]["R_ADJACENT"] == 1) or (cp.vl["BSD_RCTA"]["R_APPROACHING"] == 1)
 
@@ -117,6 +120,16 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     if self.CP.flags & SubaruFlags.PREGLOBAL:
       self.cruise_button = cp_cam.vl["ES_Distance"]["Cruise_Button"]
       self.ready = not cp_cam.vl["ES_DashStatus"]["Not_Ready_Startup"]
+      if self.CP.openpilotLongitudinalControl:
+        self.es_brake_msg = copy.copy(cp_cam.vl["ES_Brake"])
+        self.es_status_msg = copy.copy(cp_cam.vl["ES_Status"])
+        ret.stockFcw = bool(self.es_brake_msg["PCB_Warning"] or self.es_brake_msg["PCB_Warning_2"])
+        ret.stockAeb = bool(self.es_brake_msg["PCB_Braking"]) and self.es_brake_msg["Brake_Pressure"] != 0
+
+        for name in self.relay_msgs:
+          _ = cp.vl[name]  # the parser adds the message on first read
+          frames = cp.vl_all[name]
+          self.relay_msgs[name] = [dict(zip(frames, values, strict=True)) for values in zip(*frames.values(), strict=True)]
     else:
       ret.steerFaultTemporary = cp.vl["Steering_Torque"]["Steer_Warning"] == 1
       ret.cruiseState.nonAdaptive = cp_cam.vl["ES_DashStatus"]["Conventional_Cruise"] == 1
@@ -144,7 +157,7 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
       self.es_infotainment_msg = copy.copy(cp_cam.vl["ES_Infotainment"])
 
     MadsCarState.update_mads(self, ret, can_parsers)
-    SnGCarState.update(self, ret, can_parsers)
+    SnGCarState.update_sng(self, ret, can_parsers)
 
     return ret, ret_sp
 

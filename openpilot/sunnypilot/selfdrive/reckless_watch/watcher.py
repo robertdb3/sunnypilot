@@ -25,11 +25,14 @@ DEFAULT_THRESHOLD_MPH = 82
 # at the threshold retriggers constantly, which is exactly the nagging this feature must avoid.
 REARM_MARGIN_MPH = 3.0
 
+# The 20-over rule starts AT 20 over, so warn before it, with the same room as the default above.
+OVER_LIMIT_MARGIN_MPH = STATUTE_ABSOLUTE_MPH - DEFAULT_THRESHOLD_MPH
+
 
 class Reason(IntEnum):
   none = 0
   absolute = 1      # over the absolute threshold
-  overLimit = 2     # 20+ over a known posted limit
+  overLimit = 2     # at or nearly 20 over a known posted limit
 
 
 @dataclass
@@ -64,13 +67,15 @@ class RecklessWatch:
     out: list[tuple[float, Reason]] = [(self.threshold_mph, Reason.absolute)]
     if speed_limit_ms > 0:
       limit_mph = speed_limit_ms * MS_TO_MPH
-      out.append((limit_mph + STATUTE_OVER_LIMIT_MPH, Reason.overLimit))
+      out.append((limit_mph + STATUTE_OVER_LIMIT_MPH - OVER_LIMIT_MARGIN_MPH, Reason.overLimit))
     out.sort()
     return out
 
   def update(self, lat: float, lon: float, horizontal_accuracy: float,
-             v_ego_ms: float, speed_limit_ms: float = 0.0) -> WatchState:
-    entered = self.state_tracker.update(lat, lon, horizontal_accuracy)
+             v_ego_ms: float, speed_limit_ms: float = 0.0, new_fix: bool = True) -> WatchState:
+    """Call every control frame. new_fix says whether the position is a fix not seen before: speed is
+    checked every call, but the crossing debounce has to count fixes, not calls."""
+    entered = new_fix and self.state_tracker.update(lat, lon, horizontal_accuracy)
     inside = bool(self.state_tracker.inside)
 
     st = WatchState(in_virginia=inside, entered_virginia=entered)
@@ -82,7 +87,7 @@ class RecklessWatch:
       return st
 
     speed_mph = v_ego_ms * MS_TO_MPH
-    breached = [(t, r) for t, r in self._limits(speed_limit_ms) if speed_mph > t]
+    breached = [(t, r) for t, r in self._limits(speed_limit_ms) if speed_mph >= t]
 
     if breached:
       threshold, reason = breached[0]

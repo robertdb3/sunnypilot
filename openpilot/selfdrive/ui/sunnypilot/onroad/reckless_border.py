@@ -7,7 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 
 import math
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -57,7 +57,7 @@ class RecklessBorderRenderer(Widget):
 
     b = UI_BORDER_SIZE
     x, y, w, h = int(rect.x), int(rect.y), int(rect.width), int(rect.height)
-    # four bands rather than a filled rect, so the camera or 3D scene stays visible
+    # four bands rather than a filled rect, so the camera view stays visible
     rl.draw_rectangle(x, y, w, b, color)
     rl.draw_rectangle(x, y + h - b, w, b, color)
     rl.draw_rectangle(x, y + b, b, h - 2 * b, color)

@@ -4,22 +4,23 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
+from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import car_owns_set_speed, set_speed_kph
 from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiRenderer, DeveloperUiState, get_bottom_dev_ui_offset
+from openpilot.selfdrive.ui.sunnypilot.onroad.edge_signals import EdgeSignals
 from openpilot.selfdrive.ui.sunnypilot.onroad.map_panel import MapPanelRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.reckless_border import RecklessBorderRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.road_name import RoadNameRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.rocket_fuel import RocketFuel
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit import SpeedLimitRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.smart_cruise_control import SmartCruiseControlRenderer
-from openpilot.selfdrive.ui.sunnypilot.onroad.turn_signal import TurnSignalController
 from openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts import CircularAlertsRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_renderer import SpeedRenderer
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
-from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer, UI_CONFIG, FONT_SIZES, COLORS, CRUISE_DISABLED_CHAR
+from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer, UI_CONFIG, FONT_SIZES, COLORS, CRUISE_DISABLED_CHAR, KM_TO_MILE, SET_SPEED_NA
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -37,7 +38,7 @@ class HudRendererSP(HudRenderer):
     self.rocket_fuel = RocketFuel()
     self.speed_limit_renderer = SpeedLimitRenderer()
     self.smart_cruise_control_renderer = SmartCruiseControlRenderer()
-    self.turn_signal_controller = TurnSignalController()
+    self.edge_signals = EdgeSignals()
     self.circular_alerts_renderer = CircularAlertsRenderer()
     self.speed_renderer = SpeedRenderer()
     self._torque_bar = TorqueBar(scale=3.0, always=True)
@@ -49,7 +50,7 @@ class HudRendererSP(HudRenderer):
     self.speed_conv: float = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
 
   def _update_state(self) -> None:
-    if ui_state.sm.recv_frame["carState"] < ui_state.started_frame:
+    if not ui_state.received_since_started("carState"):
       return
 
     if ui_state.CP_SP is not None:
@@ -58,17 +59,23 @@ class HudRendererSP(HudRenderer):
     self.speed_cluster = ui_state.sm['carState'].cruiseState.speedCluster * self.speed_conv
 
     super()._update_state()
+    if car_owns_set_speed(ui_state.CP, ui_state.CP_SP):
+      self.set_speed = set_speed_kph(ui_state.sm['carState'], ui_state.CP, ui_state.CP_SP)
+      self.is_cruise_set = 0 < self.set_speed < SET_SPEED_NA
+      if self.is_cruise_set and not ui_state.is_metric:
+        self.set_speed *= KM_TO_MILE
     self.map_panel_renderer.update()
     self.road_name_renderer.update()
     self.reckless_border.update()
     self.speed_limit_renderer.update()
     self.smart_cruise_control_renderer.update()
-    self.turn_signal_controller.update()
+    self.edge_signals.update()
     self.circular_alerts_renderer.update()
     self.speed_renderer.update()
 
   def _get_icbm_status(self):
-    if not self.pcm_cruise_speed and ui_state.sm['carControl'].enabled:
+    # when the car owns the set speed, the big number already is the car's
+    if not self.pcm_cruise_speed and not car_owns_set_speed(ui_state.CP, ui_state.CP_SP) and ui_state.sm['carControl'].enabled:
       if round(self.set_speed) != round(self.speed_cluster):
         self.icbm_active_counter = 3 * gui_app.target_fps  # 3 seconds usually
       elif self.icbm_active_counter > 0:
@@ -82,6 +89,8 @@ class HudRendererSP(HudRenderer):
     long_plan_sp = ui_state.sm['longitudinalPlanSP']
     long_override = ui_state.sm['carControl'].cruiseControl.override
     self._get_icbm_status()
+    if not self.is_cruise_set:
+      return  # nothing to show; the speed limit sign moves into this spot
 
     set_speed_width = UI_CONFIG.set_speed_width_metric if ui_state.is_metric else UI_CONFIG.set_speed_width_imperial
     x = rect.x + 60 + (UI_CONFIG.set_speed_width_imperial - set_speed_width) // 2
@@ -148,7 +157,7 @@ class HudRendererSP(HudRenderer):
     self.road_name_renderer.render(rect)
     self.speed_limit_renderer.render(rect)
     self.smart_cruise_control_renderer.render(rect)
-    self.turn_signal_controller.render(rect)
+    self.edge_signals.render(rect)
     self.circular_alerts_renderer.render(rect)
     self.rocket_fuel.render(rect, ui_state.sm)
     self.reckless_border.render(rect)

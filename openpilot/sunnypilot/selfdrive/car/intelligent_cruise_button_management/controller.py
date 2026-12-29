@@ -11,6 +11,7 @@ from opendbc.car.structs import car
 from opendbc.car import structs, apply_hysteresis
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_CTRL
+from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.curve_slowdown import CURVE_MARK, CurveSlowdown
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import get_minimum_set_speed
 from openpilot.sunnypilot.selfdrive.car.cruise_ext import CRUISE_BUTTON_TIMER, update_manual_button_timers
 
@@ -36,6 +37,7 @@ class IntelligentCruiseButtonManagement:
     self.CP_SP = CP_SP
 
     self.v_target = 0
+    self.v_target_published = 0.0
     self.v_cruise_cluster = 0
     self.v_cruise_min = 0
     self.cruise_button = SendButtonState.none
@@ -49,6 +51,9 @@ class IntelligentCruiseButtonManagement:
     self.is_metric = False
 
     self.cruise_button_timers = CRUISE_BUTTON_TIMER
+
+    # only the preglobal Subaru port knows CURVE_MARK, and the speeds in there were measured on that car
+    self.curve_slowdown = CurveSlowdown(DT_CTRL) if CP.brand == "subaru" else None
 
   @property
   def v_cruise_equal(self) -> bool:
@@ -70,6 +75,15 @@ class IntelligentCruiseButtonManagement:
     self.v_target_ms_last = apply_hysteresis(target, self.v_target_ms_last, HYST_GAP * ms_conv)
 
     self.v_target = round(self.v_target_ms_last * speed_conv)
+    self.v_target_published = float(self.v_target)
+    if self.curve_slowdown is not None:
+      vision = LP_SP.smartCruiseControl.vision
+      curve_target = self.curve_slowdown.update(vision.enabled and CS.cruiseState.enabled, self.v_target, CS.vEgo * speed_conv,
+                                                vision.maxPredictedLateralAccel, self.is_metric)
+      if curve_target is not None and curve_target < self.v_target:
+        self.v_target = curve_target
+        self.v_target_published = curve_target + CURVE_MARK
+
     self.v_cruise_min = get_minimum_set_speed(self.is_metric)
     self.v_cruise_cluster = round(CS.cruiseState.speedCluster * speed_conv)
 

@@ -4,10 +4,12 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.selfdrive.ui.onroad.hud_renderer import COLORS
+from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import car_owns_set_speed
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.curve_slowdown import CURVE_MARK
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.sunnypilot.lib.utils import AlertFadeAnimator
@@ -19,6 +21,7 @@ class SmartCruiseControlRenderer(Widget):
     super().__init__()
     self.vision_enabled = False
     self.vision_active = False
+    self.vision_label = "SCC-V"
     self.map_enabled = False
     self.map_active = False
     self.long_override = False
@@ -37,6 +40,11 @@ class SmartCruiseControlRenderer(Widget):
 
       self.vision_enabled = vision.enabled
       self.vision_active = vision.active
+      if car_owns_set_speed(ui_state.CP, ui_state.CP_SP):
+        # it can only slow this car through the cruise buttons, so show it only while it is doing that
+        self.vision_enabled = sm["selfdriveStateSP"].intelligentCruiseButtonManagement.vTarget % 1 == CURVE_MARK
+        self.vision_active = False
+        self.vision_label = "CURVE"
       self.map_enabled = map_.enabled
       self.map_active = map_.active
 
@@ -98,7 +106,7 @@ class SmartCruiseControlRenderer(Widget):
 
     if self.vision_enabled:
       alpha = self._vision_fade.alpha if self.vision_active else 1.0
-      self._draw_icon(rect.x + rect.width / 2, rect.height, x_offset, y_scc_v, "SCC-V", alpha)
+      self._draw_icon(rect.x + rect.width / 2, rect.height, x_offset, y_scc_v, self.vision_label, alpha)
 
     if self.map_enabled:
       alpha = self._map_fade.alpha if self.map_active else 1.0

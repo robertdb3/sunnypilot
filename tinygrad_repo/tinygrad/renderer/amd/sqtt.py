@@ -4,9 +4,8 @@ This module provides encoding and decoding of raw SQTT byte streams.
 The format is nibble-based with variable-width packets determined by a state machine.
 Uses BitField infrastructure from dsl.py, similar to GPU instruction encoding.
 """
-from __future__ import annotations
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Iterator, ClassVar
 from enum import Enum
 from tinygrad.helpers import getenv, colored
 from tinygrad.renderer.amd.dsl import BitField, FixedBitField, Inst, bits
@@ -186,11 +185,13 @@ class PacketType:
   encoding: FixedBitField
   _raw: int
   _time: int
+  _fields: ClassVar[dict[str, BitField]]
+  _size_nibbles: ClassVar[int]
 
   def __init_subclass__(cls, **kwargs):
     super().__init_subclass__(**kwargs)
-    cls._fields = {k: v for k, v in cls.__dict__.items() if isinstance(v, BitField)}  # type: ignore[attr-defined]
-    cls._size_nibbles = ((max((f.hi for f in cls._fields.values()), default=0) + 4) // 4)  # type: ignore[attr-defined]
+    cls._fields = {k: v for k, v in cls.__dict__.items() if isinstance(v, BitField)}
+    cls._size_nibbles = ((max((f.hi for f in cls._fields.values()), default=0) + 4) // 4)
 
   @classmethod
   def from_raw(cls, raw: int, time: int = 0):
@@ -199,7 +200,7 @@ class PacketType:
     return inst
 
   def __repr__(self) -> str:
-    fields_str = ", ".join(f"{k}={getattr(self, k)}" for k in self._fields if not k.startswith('_') and k != 'encoding')  # type: ignore[attr-defined]
+    fields_str = ", ".join(f"{k}={getattr(self, k)}" for k in self._fields if not k.startswith('_') and k != 'encoding')
     return f"{self.__class__.__name__}({fields_str})"
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -579,7 +580,7 @@ def _build_decode_tables(packet_types: dict[int, type[PacketType]]) -> tuple[dic
   for opcode, pkt_cls in packet_types.items():
     delta_field = getattr(pkt_cls, 'delta', delta_base)
     special = _special.get(pkt_cls, 0)
-    decode_info[opcode] = (pkt_cls, pkt_cls._size_nibbles, delta_field.lo if delta_field else 0, delta_field.mask if delta_field else 0, delta_mul,  # type: ignore[attr-defined]
+    decode_info[opcode] = (pkt_cls, pkt_cls._size_nibbles, delta_field.lo if delta_field else 0, delta_field.mask if delta_field else 0, delta_mul,
                            special)
   return decode_info, state_table
 
@@ -591,6 +592,8 @@ def decode(data: bytes) -> Iterator[PacketType]:
   """Decode raw SQTT blob, yielding packet instances. Auto-detects RDNA (layout 3/4) vs CDNA."""
   n, reg, pos, nib_off, nib_count, time, ts_offset = len(data), 0, 0, 0, 16, 0, None
   decode_info, state_table = _DECODE_INFO_RDNA3, _STATE_TABLE_RDNA3  # start RDNA3, auto-detect switches if needed
+  # in CDNA, packets can arrive before timestamp does, queue them here
+  packets_since_reset:list[PacketType] = []
 
   while pos + ((nib_count + nib_off + 1) >> 1) <= n:
     need = nib_count - nib_off
@@ -614,8 +617,15 @@ def decode(data: bytes) -> Iterator[PacketType]:
     elif special == 4:  # CDNA_TIMESTAMP (absolute timestamp anchoring)
       if (reg >> 4) & 0xfff == 0:  # unk_0 == 0 means absolute timestamp
         abs_ts = reg >> 16
+        if packets_since_reset: time = packets_since_reset[0]._time
         if ts_offset is None: ts_offset = abs_ts - time
         else: time = ((abs_ts - ts_offset) & ~3) - 4
+        if packets_since_reset:
+          shift = time - packets_since_reset[0]._time
+          for buffered in packets_since_reset: buffered._time += shift
+          time = packets_since_reset[-1]._time
+          yield from packets_since_reset
+          packets_since_reset.clear()
       delta = 0
     time += delta
     pkt = pkt_cls.from_raw(reg, time)
@@ -629,7 +639,12 @@ def decode(data: bytes) -> Iterator[PacketType]:
         if special == 4 and (reg >> 4) & 0xfff == 0:  # CDNA_TIMESTAMP absolute
           ts_offset = (reg >> 16) - time
         pkt = pkt_cls.from_raw(reg, time)
-    yield pkt
+    if isinstance(pkt, CDNA_MISC) and pkt.misc_type == 1: # TIME_RESET
+      yield from packets_since_reset
+      packets_since_reset = [pkt]
+    elif packets_since_reset: packets_since_reset.append(pkt)
+    else: yield pkt
+  yield from packets_since_reset
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MAPPER
@@ -644,17 +659,21 @@ class InstructionInfo:
 def map_insts(data:bytes, lib:bytes, target:str) -> Iterator[tuple[PacketType, InstructionInfo|None]]:
   """maps SQTT packets to instructions, yields (packet, instruction_info or None)"""
   # map pcs to insts
-  from tinygrad.viz.serve import amd_decode
-  pc_map = amd_decode(lib, target)
+  from tinygrad.viz.serve import amd_decode, get_arch, get_elf_section
+  pc_map = amd_decode((text:=get_elf_section(lib, ".text")).content, get_arch(target), text.header.sh_addr)
   wave_pc:dict[tuple[int, int], int] = {}
-  cdna_imm_queue:dict[tuple[int, int], list[CDNA_ISSUE|None]] = {}
+  cdna_imm_queue:dict[tuple[int, int], list[CDNA_ISSUE]] = {}
   def cdna_imm_dequeue(key:tuple[int, int]) -> Iterator[tuple[PacketType, InstructionInfo]]:
     pending = cdna_imm_queue[key]
-    while pending and (p:=pending[0]) is not None:
+    while pending and ((p:=pending[0]).inst >> (key[1]*2)) & 3 == 3:
       pending.pop(0)
       if (inst:=pc_map[pc:=wave_pc[key]]).op_name not in {'S_NOP', 'S_WAITCNT', 'S_SETPRIO'}: continue
       wave_pc[key] += inst.size()
       yield (p, InstructionInfo(pc, key[1], inst))
+  # s_delay_alu, s_wait_alu and s_barrier_wait instructions are skipped
+  def next_inst(key:tuple[int, int]) -> tuple[int, Inst]:
+    while getattr(inst:=pc_map[pc:=wave_pc[key]], 'op_name', '') in {"S_DELAY_ALU", "S_WAIT_ALU", "S_BARRIER_WAIT"}: wave_pc[key] += inst.size()
+    return pc, inst
   # RDNA selects one SIMD for instruction tracing, CDNA traces multiple SIMDs
   simd:int = 0
   for p in decode(data):
@@ -670,16 +689,16 @@ def map_insts(data:bytes, lib:bytes, target:str) -> Iterator[tuple[PacketType, I
       # immediate mask may yield multiple times per packet
       for wave in range(16):
         if p.mask & (1 << wave):
-          inst = pc_map[pc:=wave_pc[(simd, wave)]]
+          pc, inst = next_inst((simd, wave))
           wave_pc[(simd, wave)] += inst.size()
           yield (p, InstructionInfo(pc, wave, inst))
     elif isinstance(p, CDNA_ISSUE):
       for wave in range(10):
-        if (status:=(p.inst >> (wave * 2)) & 3) in {2, 3}:
-          cdna_imm_queue.setdefault(key:=(p.simd, wave), []).append(p if status == 3 else None)
+        if ((p.inst >> (wave * 2)) & 3) in {2, 3}:
+          cdna_imm_queue.setdefault(key:=(p.simd, wave), []).append(p)
           yield from cdna_imm_dequeue(key)
     elif isinstance(p, CDNA_INST):
-      cdna_imm_queue[(p.simd, p.wave)].pop(0)
+      p._time = cdna_imm_queue[(p.simd, p.wave)].pop(0)._time
       inst = pc_map[pc:=wave_pc[(p.simd, p.wave)]]
       if p.op == InstOpCDNA.JUMP:
         x = getattr(inst, 'simm16') & 0xffff
@@ -690,13 +709,9 @@ def map_insts(data:bytes, lib:bytes, target:str) -> Iterator[tuple[PacketType, I
       yield from cdna_imm_dequeue((p.simd, p.wave))
     # map INST events on this SIMD to the program counter, we know the waves
     elif isinstance(p, (VALUINST, INST, INST_RDNA4, IMMEDIATE)) and not (isinstance(p, (INST, INST_RDNA4)) and p.op.name.startswith("OTHER_")):
-      inst = pc_map[pc:=wave_pc[(simd, p.wave)]]
-      # s_delay_alu, s_wait_alu and s_barrier_wait instructions are skipped
-      while (inst_op:=getattr(inst, 'op_name', '')) in {"S_DELAY_ALU", "S_WAIT_ALU", "S_BARRIER_WAIT"}:
-        wave_pc[(simd, p.wave)] += inst.size()
-        inst = pc_map[pc:=wave_pc[(simd, p.wave)]]
+      pc, inst = next_inst((simd, p.wave))
       # assert branch always has a JUMP packet
-      if "BRANCH" in inst_op and not (isinstance(p, (INST, INST_RDNA4)) and p.op.name.startswith("JUMP")):
+      if "BRANCH" in (inst_op:=getattr(inst, 'op_name', '')) and not (isinstance(p, (INST, INST_RDNA4)) and p.op.name.startswith("JUMP")):
         raise AssertionError(f"{inst_op} can only be followed by JUMP, got {p}")
       # JUMP handling
       if isinstance(p, (INST, INST_RDNA4)) and p.op in {InstOp.JUMP, InstOpRDNA4.JUMP}:

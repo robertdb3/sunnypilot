@@ -33,6 +33,10 @@ COARSE_SNAP = 5          # mph the coarse tap snaps to
 # display-unit target against a m/s cluster speed would be off by the conversion factor. It also
 # keeps this correct for a metric car, where both sides are simply kph instead.
 
+# The shared controller adds this to a target it lowered for a curve (curve_slowdown.py). It is not a new speed
+# limit, so it must not end the driver's own set speed. Rounding the target drops it.
+CURVE_MARK = 0.25
+
 # ES_Distance goes out every 5 frames (20 Hz), so a press occupies one 50 ms slot.
 PRESS_CONFIRM_TIMEOUT = 1.2    # s to wait for the set speed to move before assuming the tap was lost
 DRIVER_COOLDOWN = 1.0          # s to stay out of the way after the driver touches a button
@@ -67,6 +71,10 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
   drops to 53, sees it undershot, and repeats. So rather than obeying the requested direction
   blindly, only press when the press strictly reduces the error. That is self-limiting, needs no
   deadband, and settles on the closest reachable set speed.
+
+  A set speed the driver chose wins until the target changes. Without that, slowing down for rain
+  or traffic lasts about a second before ICBM taps the speed back up to the limit. Slowing for a
+  curve is not a new target: it leaves a driver's set speed alone, and does not end the hold.
   """
 
   def __init__(self, CP, CP_SP):
@@ -74,6 +82,36 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
     self.driver_active_frame = -10_000
     self.pending_since_frame: int | None = None
     self.cluster_at_press = 0
+
+    self.driver_pressed_prev = False
+    self.driver_press_cluster: int | None = None   # set speed when the driver's press began
+    self.driver_hold = False
+    self.target_last = 0
+
+  def _update_driver_hold(self, target: int, cluster: int, pressed: bool, engaged: bool, frame: int,
+                          curve: bool = False) -> None:
+    """Hold off once the driver changes the set speed, until the target itself changes."""
+    # A missing limit arrives as 0. The same limit coming back after a gap in the map data is not a change.
+    if target > 0 and not curve:
+      if self.target_last > 0 and target != self.target_last:
+        self.driver_hold = False
+      self.target_last = target
+
+    # The press that engages cruise also moves the set speed, but only after cruise reports engaged.
+    # It is not the driver overriding ICBM, so only presses that begin while engaged count.
+    if pressed and not self.driver_pressed_prev:
+      self.driver_press_cluster = cluster if engaged and cluster > 0 else None
+    self.driver_pressed_prev = pressed
+
+    if pressed:
+      self.driver_active_frame = frame
+    elif (frame - self.driver_active_frame) * DT_CTRL >= DRIVER_COOLDOWN:
+      self.driver_press_cluster = None
+
+    # Judge by the set speed rather than the button: RES also just pulls away from a stop.
+    if engaged and self.driver_press_cluster is not None and cluster > 0 and cluster != self.driver_press_cluster:
+      self.driver_hold = True
+      self.driver_press_cluster = None
 
   def _candidates(self, v: int, increase: bool) -> list[tuple[int, int]]:
     """(predicted set speed, button) in preference order: coarse to close, fine to land."""
@@ -87,25 +125,34 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
   def button_for(self, CC_SP, CS, frame: int) -> int:
     """Return the Cruise_Button value to send this cycle, or BUTTON_NONE."""
     icbm = getattr(CC_SP, "intelligentCruiseButtonManagement", None)
-    if icbm is None or icbm.sendButton == SendButtonState.none:
+    if icbm is None:
       return BUTTON_NONE
 
+    v_target = getattr(icbm, "vTarget", 0.0)
+    target = round(v_target)
+    cluster = round(getattr(icbm, "vCruiseCluster", 0.0))
+    engaged = CS.out.cruiseState.enabled
+
+    # Runs every cycle, before anything returns, so no press or limit change goes unseen.
+    self._update_driver_hold(target, cluster, CS.cruise_button != BUTTON_NONE, engaged, frame,
+                             curve=v_target % 1 == CURVE_MARK)
+
     # Only ever nudge a cruise system that is actually engaged.
-    if not CS.out.cruiseState.enabled:
+    if icbm.sendButton == SendButtonState.none or not engaged:
       return BUTTON_NONE
 
     # Preglobal Subaru publishes no cruise buttonEvents, so the shared controller's
     # "driver is pressing" check (controller.py:113) can never fire on this platform. Watch the
     # raw relayed button instead and yield the bus while the driver is adjusting.
     if CS.cruise_button != BUTTON_NONE:
-      self.driver_active_frame = frame
       self.pending_since_frame = None
       return BUTTON_NONE
 
     if (frame - self.driver_active_frame) * DT_CTRL < DRIVER_COOLDOWN:
       return BUTTON_NONE
 
-    cluster = round(getattr(icbm, "vCruiseCluster", 0.0))
+    if self.driver_hold:
+      return BUTTON_NONE
 
     # Wait for the previous tap to land before sending another. Gating on observed movement
     # instead of a fixed interval makes overshoot structurally impossible rather than tuned away,
@@ -117,7 +164,6 @@ class IntelligentCruiseButtonManagementInterface(IntelligentCruiseButtonManageme
         return BUTTON_NONE
       self.pending_since_frame = None
 
-    target = round(getattr(icbm, "vTarget", 0.0))
     if target <= 0 or cluster <= 0:
       return BUTTON_NONE
 

@@ -4,6 +4,7 @@ from opendbc.car import Bus, make_tester_present_msg
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
+from opendbc.car.subaru.longitudinal import LongController, get_long_tune, preglobal_aeb_event
 from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 
 from opendbc.sunnypilot.car.subaru.icbm import IntelligentCruiseButtonManagementInterface
@@ -29,6 +30,23 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
 
     self.p = CarControllerParams(CP)
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+
+    self.long = None
+    if CP.openpilotLongitudinalControl and CP.flags & SubaruFlags.PREGLOBAL:
+      long_tune = get_long_tune(CP.carFingerprint, CP.carFw)
+      assert long_tune is not None
+      self.long = LongController(long_tune)
+    self.relay_counter_last: dict[str, float] = {}
+
+  def unrelayed(self, name, CS):
+    # The camera faults if a counter skips or repeats, so relay each message once and in order
+    msgs = CS.relay_msgs[name]
+    counters = [msg["COUNTER"] for msg in msgs]
+    last = self.relay_counter_last.get(name)
+    msgs = msgs[counters.index(last) + 1 if last in counters else 0:]
+    if msgs:
+      self.relay_counter_last[name] = msgs[-1]["COUNTER"]
+    return msgs
 
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
@@ -82,6 +100,15 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
 
     # *** alerts and pcm cancel ***
     if self.CP.flags & SubaruFlags.PREGLOBAL:
+      if self.long is not None:
+        self.long.update(CC, CS, preglobal_aeb_event(CS))
+
+        # The camera faults if the car doesn't respond to its commands, so send it the response it expects
+        for msg in self.unrelayed("Brake_Type", CS):
+          can_sends.append(subarucan.create_preglobal_brake_type(self.packer, msg, CS.es_brake_msg))
+        for msg in self.unrelayed("Throttle", CS):
+          can_sends.append(subarucan.create_preglobal_throttle(self.packer, msg, self.long.gas_tap))
+
       driver_main_pressed = CS.cruise_button == 1
       self.main_cruise.update(self.frame, CS.out.cruiseState.available, driver_main_pressed)
 
@@ -110,8 +137,9 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
         elif self.main_cruise.should_restore(CS.out.cruiseState.available, CS.ready):
           cruise_button = 1
           mocked_main_press = True
-        # match the stock ACC set speed to the speed limit by tapping SET / RES
-        elif icbm_button := IntelligentCruiseButtonManagementInterface.button_for(self, CC_SP, CS, self.frame):
+        # match the stock ACC set speed to the speed limit by tapping SET / RES.
+        # Never with openpilot longitudinal, which follows the limit itself
+        elif self.long is None and (icbm_button := IntelligentCruiseButtonManagementInterface.button_for(self, CC_SP, CS, self.frame)):
           cruise_button = icbm_button
         else:
           cruise_button = CS.cruise_button
@@ -125,7 +153,13 @@ class CarController(CarControllerBase, SnGCarController, IntelligentCruiseButton
         if mocked_main_press:
           self.main_cruise.mocked_press(self.frame)
 
-        can_sends.append(subarucan.create_preglobal_es_distance(self.packer, cruise_button, CS.es_distance_msg))
+        can_sends.append(subarucan.create_preglobal_es_distance(self.packer, cruise_button, CS.es_distance_msg, self.long, CC.enabled))
+
+        if self.long is not None:
+          can_sends.append(subarucan.create_preglobal_es_status(self.packer, CS.es_status_msg, CC.longActive, self.long))
+          can_sends.append(subarucan.create_preglobal_es_brake(self.packer, CS.es_brake_msg, CC.longActive, self.long))
+          self.long.throttle_sent = self.long.throttle
+          self.long.brake_sent = self.long.brake
 
     else:
       if self.frame % 10 == 0:
