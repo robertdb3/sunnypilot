@@ -730,6 +730,10 @@ EyeSight fault light, and cycle the ignition before relying on AEB. If the comma
 **Rollback:** turn the toggle off (takes effect on the next drive), or switch the branch back to
 `custompilot-staging`. pandad reflashes the firmware that ships with whatever build is installed.
 
+**Fonts (`0028`):** numbers and headings are Overpass, everything else is IBM Plex Sans, as `Signs-*.ttf` and
+`Text-*.ttf` next to the Inter files, which stay. `tools/build_fonts.py` builds them to Inter's cap height and baseline,
+so layouts do not move. To go back to Inter, drop `0028` from the build.
+
 ### 19. Two weeks of red builds: upstream moved to AGNOS 20 and a software-rendered UI
 
 **What happened:** every scheduled build from 2026-11-29 failed in `apply_candidate.sh` on `0003`, and the
