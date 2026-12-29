@@ -1,0 +1,174 @@
+Home screen: show and switch between ICBM and Alpha gas and brake
+
+TEST BRANCH ONLY. A green or orange card says which one the next drive uses. Going back to ICBM also turns the
+ICBM setting on again, which turning Alpha on deletes.
+
+diff --git a/openpilot/selfdrive/ui/sunnypilot/cruise_mode.py b/openpilot/selfdrive/ui/sunnypilot/cruise_mode.py
+new file mode 100644
+index 0000000..89f029a
+--- /dev/null
++++ b/openpilot/selfdrive/ui/sunnypilot/cruise_mode.py
+@@ -0,0 +1,36 @@
++"""Which cruise the next drive uses: EyeSight's with ICBM, or openpilot's gas and brake (Alpha)."""
++from enum import Enum
++
++
++class CruiseMode(Enum):
++  ICBM = "icbm"
++  ALPHA = "alpha"
++  STOCK = "stock"  # neither: EyeSight's cruise, and nothing presses the buttons
++
++
++def get_mode(params) -> CruiseMode:
++  if params.get_bool("AlphaLongitudinalEnabled"):
++    return CruiseMode.ALPHA
++  return CruiseMode.ICBM if params.get_bool("IntelligentCruiseButtonManagement") else CruiseMode.STOCK
++
++
++def alpha_available(ui_state) -> bool:
++  """From the car's last start. False after switching from a build without it, until the car has been started once."""
++  return ui_state.CP is not None and ui_state.CP.alphaLongitudinalAvailable
++
++
++def set_mode(ui_state, mode: CruiseMode) -> bool:
++  """Switch between ICBM and ALPHA. Only while parked, because the car reads it when it starts."""
++  if not ui_state.is_offroad() or (mode == CruiseMode.ALPHA and not alpha_available(ui_state)):
++    return False
++
++  params = ui_state.params
++  if mode == CruiseMode.ALPHA:
++    params.put_bool("AlphaLongitudinalEnabled", True, block=True)
++  else:
++    # Both are written before the refresh below. With neither on, it would also clear the settings that depend
++    # on one of them, like the Smart Cruise Control toggles
++    params.put_bool("AlphaLongitudinalEnabled", False, block=True)
++    params.put_bool("IntelligentCruiseButtonManagement", True, block=True)
++  ui_state.update_params()
++  return get_mode(params) == mode
+diff --git a/openpilot/selfdrive/ui/sunnypilot/layouts/cruise_mode_card.py b/openpilot/selfdrive/ui/sunnypilot/layouts/cruise_mode_card.py
+new file mode 100644
+index 0000000..70c8c8b
+--- /dev/null
++++ b/openpilot/selfdrive/ui/sunnypilot/layouts/cruise_mode_card.py
+@@ -0,0 +1,68 @@
++"""Home screen card that shows, and switches, who drives the gas and brake."""
++import raylib_nb as rl
++from openpilot.selfdrive.ui.sunnypilot.cruise_mode import CruiseMode, alpha_available, get_mode, set_mode
++from openpilot.selfdrive.ui.ui_state import ui_state
++from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos, TextAlignment
++from openpilot.system.ui.lib.multilang import tr
++from openpilot.system.ui.widgets import DialogResult, Widget
++from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog
++from openpilot.system.ui.widgets.label import gui_label
++
++SWITCH_WIDTH = 720
++PADDING = 25
++
++ALPHA_COLOR = rl.Color(214, 98, 0, 255)
++ICBM_COLOR = rl.Color(23, 134, 68, 255)
++STOCK_COLOR = rl.Color(70, 70, 70, 255)
++SWITCH_COLOR = rl.Color(0, 0, 0, 110)
++SELECTED_COLOR = rl.Color(255, 255, 255, 255)
++SELECTED_TEXT = rl.Color(20, 20, 20, 255)
++OTHER_TEXT = rl.Color(255, 255, 255, 230)
++DISABLED_TEXT = rl.Color(255, 255, 255, 90)
++
++TITLES = {CruiseMode.ICBM: "ICBM", CruiseMode.ALPHA: "ALPHA GAS & BRAKE", CruiseMode.STOCK: "STOCK CRUISE"}
++COLORS = {CruiseMode.ICBM: ICBM_COLOR, CruiseMode.ALPHA: ALPHA_COLOR, CruiseMode.STOCK: STOCK_COLOR}
++
++
++class CruiseModeCard(Widget):
++  def __init__(self):
++    super().__init__()
++    self._icbm_rect = rl.Rectangle(0, 0, 0, 0)
++    self._alpha_rect = rl.Rectangle(0, 0, 0, 0)
++
++  def _render(self, rect: rl.Rectangle):
++    mode = get_mode(ui_state.params)
++    rl.draw_rectangle_rounded(rect, 0.12, 10, COLORS[mode])
++
++    text = rl.Rectangle(rect.x + 50, rect.y, rect.width - SWITCH_WIDTH - 50 - 2 * PADDING, rect.height)
++    if mode != CruiseMode.ALPHA and not alpha_available(ui_state):
++      # Alpha is greyed out right after switching builds. Say why it can't be tapped
++      gui_label(rl.Rectangle(text.x, rect.y + 112, text.width, 50), tr("Start the car once to unlock Alpha"), 40, rl.WHITE)
++      text = rl.Rectangle(text.x, rect.y + 32, text.width, 75)
++    gui_label(text, tr(TITLES[mode]), 68, rl.WHITE, font_weight=FontWeight.BOLD)
++
++    switch = rl.Rectangle(rect.x + rect.width - SWITCH_WIDTH - PADDING, rect.y + PADDING, SWITCH_WIDTH, rect.height - 2 * PADDING)
++    rl.draw_rectangle_rounded(switch, 0.25, 10, SWITCH_COLOR)
++    half = switch.width / 2
++    self._icbm_rect = rl.Rectangle(switch.x, switch.y, half, switch.height)
++    self._alpha_rect = rl.Rectangle(switch.x + half, switch.y, half, switch.height)
++    self._render_option(self._icbm_rect, tr("ICBM"), mode == CruiseMode.ICBM, True)
++    self._render_option(self._alpha_rect, tr("Alpha"), mode == CruiseMode.ALPHA, alpha_available(ui_state))
++
++  @staticmethod
++  def _render_option(rect: rl.Rectangle, text: str, selected: bool, available: bool):
++    if selected:
++      rl.draw_rectangle_rounded(rl.Rectangle(rect.x + 8, rect.y + 8, rect.width - 16, rect.height - 16), 0.25, 10, SELECTED_COLOR)
++    color = SELECTED_TEXT if selected else OTHER_TEXT if available else DISABLED_TEXT
++    gui_label(rect, text, 58, color, font_weight=FontWeight.BOLD, alignment=TextAlignment.CENTER)
++
++  def _handle_mouse_release(self, mouse_pos: MousePos):
++    super()._handle_mouse_release(mouse_pos)
++    point = rl.Vector2(mouse_pos.x, mouse_pos.y)
++    mode = get_mode(ui_state.params)
++    if rl.check_collision_point_rec(point, self._icbm_rect) and mode != CruiseMode.ICBM:
++      set_mode(ui_state, CruiseMode.ICBM)
++    elif rl.check_collision_point_rec(point, self._alpha_rect) and mode != CruiseMode.ALPHA and alpha_available(ui_state):
++      gui_app.push_widget(ConfirmDialog(
++        tr("Use Alpha gas and brake? It is experimental. Stay ready to brake at any time."), tr("Use Alpha"),
++        callback=lambda result: set_mode(ui_state, CruiseMode.ALPHA) if result == DialogResult.CONFIRM else None))
+diff --git a/openpilot/selfdrive/ui/sunnypilot/layouts/home.py b/openpilot/selfdrive/ui/sunnypilot/layouts/home.py
+index 72d4547..7a4ac46 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/layouts/home.py
++++ b/openpilot/selfdrive/ui/sunnypilot/layouts/home.py
+@@ -8,6 +8,7 @@ import time
+ import raylib_nb as rl
+ from openpilot.common.constants import CV
+ from openpilot.selfdrive.ui.layouts.home import HomeLayout, HomeLayoutState, HEAD_BUTTON_FONT_SIZE, REFRESH_INTERVAL, SPACING
++from openpilot.selfdrive.ui.sunnypilot.layouts.cruise_mode_card import CruiseModeCard
+ from openpilot.selfdrive.ui.sunnypilot.layouts.settings.trips import TripsLayout
+ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
+@@ -17,6 +18,8 @@ from openpilot.system.ui.widgets.label import gui_label
+ 
+ BRAND_FONT_SIZE = 48
+ BRAND_DESC_SPACING = 12
++CRUISE_MODE_HEIGHT = 190
++COMPACT_CARD_HEIGHT = 400  # below this a trips card has no room for its icons
+ 
+ 
+ class HomeTrips(TripsLayout):
+@@ -45,10 +48,12 @@ class HomeTrips(TripsLayout):
+                (self._icon_distance, int(distance), tr("KM") if is_metric else tr("Miles")),
+                (self._icon_hours, int(data.get("minutes", 0) / 60), tr("Hours")))
+     col_width = width / len(columns)
+-    top = y + (height - 250) / 2 + 25
++    compact = height < COMPACT_CARD_HEIGHT
++    top = y + (height - 160) / 2 - 60 if compact else y + (height - 250) / 2 + 25
+     for i, (icon, value, unit) in enumerate(columns):
+       col_x = x + i * col_width
+-      rl.draw_texture_ex(icon, rl.Vector2(int(col_x + (col_width - icon.width) / 2), int(top + (80 - icon.height) / 2)), 0.0, 1.0, rl.WHITE)
++      if not compact:
++        rl.draw_texture_ex(icon, rl.Vector2(int(col_x + (col_width - icon.width) / 2), int(top + (80 - icon.height) / 2)), 0.0, 1.0, rl.WHITE)
+       gui_label(rl.Rectangle(col_x, top + 90, col_width, 105), f"{value:,}", 100, font_weight=FontWeight.BOLD, alignment=TextAlignment.CENTER)
+       gui_label(rl.Rectangle(col_x, top + 200, col_width, 50), unit, 44, rl.Color(160, 160, 160, 255), alignment=TextAlignment.CENTER)
+     return y + height
+@@ -58,11 +63,15 @@ class HomeLayoutSP(HomeLayout):
+   def __init__(self):
+     super().__init__()
+     self._trips = HomeTrips()
++    self._cruise_mode = CruiseModeCard()
+ 
+   def _render_home_content(self):
+     # trips instead of the comma prime and Firehose panels. An unpaired device still needs the pairing button
+     if ui_state.prime_state.is_paired():
+-      self._trips.render(self.content_rect)
++      rect = self.content_rect
++      self._cruise_mode.render(rl.Rectangle(rect.x, rect.y, rect.width, CRUISE_MODE_HEIGHT))
++      used = CRUISE_MODE_HEIGHT + SPACING
++      self._trips.render(rl.Rectangle(rect.x, rect.y + used, rect.width, rect.height - used))
+     else:
+       super()._render_home_content()
+ 

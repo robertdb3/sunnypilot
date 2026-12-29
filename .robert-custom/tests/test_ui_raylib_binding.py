@@ -43,7 +43,8 @@ class TestUiRaylibBinding(unittest.TestCase):
 
   def test_custom_ui_files_use_raylib_nb(self):
     for rel in ("selfdrive/ui/sunnypilot/onroad/map_panel.py", "selfdrive/ui/sunnypilot/onroad/reckless_border.py",
-                "selfdrive/ui/sunnypilot/onroad/edge_signals.py", "selfdrive/ui/sunnypilot/layouts/home.py"):
+                "selfdrive/ui/sunnypilot/onroad/edge_signals.py", "selfdrive/ui/sunnypilot/layouts/home.py",
+                "selfdrive/ui/sunnypilot/layouts/cruise_mode_card.py"):
       self.assertIn("raylib_nb", imported_modules(ROOT / rel), rel)
 
 

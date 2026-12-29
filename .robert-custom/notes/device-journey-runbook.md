@@ -714,8 +714,10 @@ upstream's shipped firmware byte for byte, and the candidate must pass opendbc's
 coverage and MISRA. With the toggle off every CAN message is unchanged, but the flashed firmware is still a
 different binary.
 
-**Turning it on:** ICBM is disabled, and sunnypilot deletes its `IntelligentCruiseButtonManagement` param, so
-re-enable ICBM if you turn this off again. SCC-V/SCC-M and Speed Limit Assist then act through the planner.
+**Turning it on:** use the card at the top of the home screen (`0025`). Green is ICBM, orange is Alpha. Tapping
+ICBM there also turns the ICBM setting back on, which turning Alpha on deletes. The Developer toggle does not. The
+Alpha side is greyed out until the car has been started once on this build, because the comma reads what the car
+supports at each start. SCC-V/SCC-M and Speed Limit Assist act through the planner while Alpha is on.
 
 **First tests, in order:** toggle off, a normal drive. Then toggle on in an empty, flat lot: engage at 10 – 20 mph,
 a gentle stop, pulling away, cancelling with the brake and with the stalk. Then quiet roads. Stop at the first
