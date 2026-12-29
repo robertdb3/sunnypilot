@@ -1,0 +1,42 @@
+Onroad: the blinker's own messages no longer brighten a dimmed screen
+
+Any message raised Auto (Dark) from about 10% to 30%, and held it there for 15 s after. At night that is every
+turn and lane change. Lane change and turn messages now show at whatever brightness the screen has. Blindspot,
+road edge and every other message still brighten it, and Screen Off still wakes for all of them.
+
+diff --git a/openpilot/selfdrive/ui/sunnypilot/quiet_alerts.py b/openpilot/selfdrive/ui/sunnypilot/quiet_alerts.py
+new file mode 100644
+index 00000000..aaeda137
+--- /dev/null
++++ b/openpilot/selfdrive/ui/sunnypilot/quiet_alerts.py
+@@ -0,0 +1,9 @@
++"""Messages that show up on a dimmed screen without brightening it."""
++
++# Silent and routine: the driver's own blinker causes them. Blindspot and road edge warnings are not here
++QUIET_EVENTS = frozenset({"preLaneChangeLeft", "preLaneChangeRight", "laneChange", "laneTurnLeft", "laneTurnRight"})
++
++
++def is_quiet(alert_type: str) -> bool:
++  """alert_type is the event's name and type, like preLaneChangeLeft/warning."""
++  return alert_type.split("/")[0] in QUIET_EVENTS
+diff --git a/openpilot/selfdrive/ui/sunnypilot/ui_state.py b/openpilot/selfdrive/ui/sunnypilot/ui_state.py
+index e3aa9943..67a39d0c 100644
+--- a/openpilot/selfdrive/ui/sunnypilot/ui_state.py
++++ b/openpilot/selfdrive/ui/sunnypilot/ui_state.py
+@@ -14,2 +14,3 @@ from openpilot.common.params import Params
+ from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
++from openpilot.selfdrive.ui.sunnypilot.quiet_alerts import is_quiet
+ from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_source
+@@ -91,2 +92,5 @@ class UIStateSP:
+     has_alert = _ui_state.started and self.onroad_brightness != OnroadBrightness.AUTO and alert is not None
++    # with the screen off, a quiet message still has to turn it on to be seen
++    if has_alert and self.onroad_brightness != OnroadBrightness.SCREEN_OFF and is_quiet(alert.alert_type):
++      has_alert = False
+ 
+@@ -301,3 +305,5 @@ class DeviceSP:
+ 
+-    if _ui_state.sm['selfdriveState'].alertSize != log.SelfdriveState.AlertSize.none:
++    ss = _ui_state.sm['selfdriveState']
++    quiet = _ui_state.onroad_brightness != OnroadBrightness.SCREEN_OFF and is_quiet(ss.alertType)
++    if ss.alertSize != log.SelfdriveState.AlertSize.none and not quiet:
+       return max(auto_floor, cur_brightness)
