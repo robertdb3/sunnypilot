@@ -730,6 +730,14 @@ EyeSight fault light, and cycle the ignition before relying on AEB. If the comma
 **Rollback:** turn the toggle off (takes effect on the next drive), or switch the branch back to
 `custompilot-staging`. pandad reflashes the firmware that ships with whatever build is installed.
 
+**Gas and brake handoff (`0029`):** after the gas is released the brakes return within 1.5 s instead of 0.3 s. Requests
+past -2 m/s², a car under 1 s ahead, or one that needs over 1 m/s² to avoid, get them at once. It does not make the
+model brake later.
+
+**True speed (`0030`):** the wheel speeds read 5.2% above GPS (2026-12-30, 2931 samples, 12 to 85 mph). The screen shows
+the true speed, and openpilot longitudinal holds it. `vEgo` is not corrected: that would shift the steering tune by 10%
+and `SPEED_OVER_SET` in the curve slowdown. Measure again after a change of tire size.
+
 **Fonts (`0028`):** numbers and headings are Overpass, everything else is IBM Plex Sans, as `Signs-*.ttf` and
 `Text-*.ttf` next to the Inter files, which stay. `tools/build_fonts.py` builds them to Inter's cap height and baseline,
 so layouts do not move. To go back to Inter, drop `0028` from the build.

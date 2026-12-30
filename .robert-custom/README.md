@@ -33,7 +33,7 @@ as current so the daily updater does not create provenance-only churn.
 1. Fetches `sunnypilot/sunnypilot:staging`.
 2. Requires the upstream `prebuilt` marker used by installable comma 3X snapshots.
 3. Applies patches `0001`, `0002`, `0004`–`0006`, the narrow prebuilt Params compatibility port, then
-   `0008`, `0017`, `0018`, `0020`, `0021`, `0022`, `0023`, `0024`, `0025`, `0026`, `0027` and `0028`, in the order `apply_candidate.sh` lists. (`0007`, `0009` and
+   `0008`, `0017`, `0018`, `0020`, `0021`, `0022`, `0023`, `0024`, `0025`, `0026`, `0027`, `0028`, `0029` and `0030`, in the order `apply_candidate.sh` lists. (`0007`, `0009` and
    `0019` were retired once upstream or AGNOS did the same thing; the 3D scene, `0003`, `0010`, `0011`,
    `0015` and `0016`, is out of the build until it is ported to the software renderer. See symptoms 12
    and 19 in the runbook.)

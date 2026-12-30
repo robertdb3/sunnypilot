@@ -1,0 +1,32 @@
+Show the true speed, and hold it with openpilot longitudinal
+
+The wheel speeds read 5.2% above GPS on this car. vEgo stays as it is because the steering tune is built on it: the
+screen gets vEgoCluster, and with openpilot longitudinal the cruise aims at the wheel speed that is truly the set speed.
+
+diff --git a/opendbc_repo/opendbc/car/subaru/carstate.py b/opendbc_repo/opendbc/car/subaru/carstate.py
+index 79e25c5c413f660c6ffd11bf191a37bac36abfa1..bcd85f5d8e1e9e42b6e5443153840f32a8c1aa31 100644
+--- a/opendbc_repo/opendbc/car/subaru/carstate.py
++++ b/opendbc_repo/opendbc/car/subaru/carstate.py
+@@ -5,3 +5,3 @@ from opendbc.car.common.conversions import Conversions as CV
+ from opendbc.car.interfaces import CarStateBase
+-from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
++from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
+ from opendbc.car import CanSignalRateCalculator
+@@ -11,2 +11,5 @@ from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarState
+ 
++# custompilot: wheel speed over GPS speed on this car, the same from 12 to 85 mph (2931 samples, 2026-12-30)
++WHEEL_SPEED_OVER_TRUE = {CAR.SUBARU_OUTBACK_PREGLOBAL_2018: 1.052}
++
+ 
+@@ -112,2 +115,11 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
+ 
++    # custompilot: the wheel speeds read high. Show the true speed, and have openpilot's own cruise hold the wheel
++    # speed that is truly the set speed. vEgo stays as it is, the steering tune is built on it.
++    if self.CP.carFingerprint in WHEEL_SPEED_OVER_TRUE:
++      over = WHEEL_SPEED_OVER_TRUE[self.CP.carFingerprint]
++      ret.vEgoCluster = ret.vEgo / over
++      ret.cruiseState.speedCluster = ret.cruiseState.speed
++      if self.CP.openpilotLongitudinalControl:
++        ret.cruiseState.speed *= over
++
+     ret.seatbeltUnlatched = cp.vl["Dashlights"]["SEATBELT_FL"] == 1

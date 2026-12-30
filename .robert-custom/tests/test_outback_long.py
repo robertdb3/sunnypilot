@@ -9,6 +9,7 @@ What has to stay true:
   - toggle off, or an engine nobody measured: the car's CAN output is the stock set, and safety gets no LONG flag
   - this car's engine gets its own tune, and the PR's engine is untouched by the additions
   - with openpilot longitudinal, ICBM never presses a button near a stop (0027)
+  - the screen and openpilot's cruise use the true speed, and vEgo stays raw: the steering tune is built on it (0030)
   - a mild slow-down doesn't shut the throttle, which this car would answer with twice the deceleration asked for
 """
 import os
@@ -20,11 +21,13 @@ from unittest.mock import patch
 REPO = os.path.join(os.path.dirname(__file__), "..", "sunnypilot")
 sys.path.insert(0, os.path.join(REPO, "opendbc_repo"))
 
-from opendbc.car import gen_empty_fingerprint, structs  # noqa: E402
+from opendbc.can import CANPacker  # noqa: E402
+from opendbc.car import Bus, gen_empty_fingerprint, structs  # noqa: E402
 from opendbc.car.subaru import carcontroller  # noqa: E402
+from opendbc.car.subaru.carstate import WHEEL_SPEED_OVER_TRUE  # noqa: E402
 from opendbc.car.subaru.interface import CarInterface  # noqa: E402
 from opendbc.car.subaru.longitudinal import LONG_TUNE, THROTTLE_INACTIVE, THROTTLE_MIN, LongController, interp  # noqa: E402
-from opendbc.car.subaru.values import CAR, SubaruSafetyFlags  # noqa: E402
+from opendbc.car.subaru.values import CAR, DBC, SubaruSafetyFlags  # noqa: E402
 
 # car_helpers loads every brand, and some need packages the build doesn't install. The PR's tests only use Subarus.
 with patch.dict(sys.modules, {"opendbc.car.car_helpers": SimpleNamespace(interfaces=dict.fromkeys(CAR, CarInterface))}):
@@ -127,6 +130,40 @@ class TestThisEngine(unittest.TestCase):
   def test_pr_engine_has_no_shut_point(self):
     for v_ego in (0., 10., 20., 35.):
       self.assertEqual(THROTTLE_MIN, interp(v_ego, tune_for(PR_ENGINE).throttle_shut))
+
+
+OVER = WHEEL_SPEED_OVER_TRUE[CAR.SUBARU_OUTBACK_PREGLOBAL_2018]
+MPH = 0.44704
+
+
+def state(alpha_long, wheel_kph=80.0, set_mph=45):
+  CI = interface(alpha_long)
+  packer = CANPacker(DBC[CAR.SUBARU_OUTBACK_PREGLOBAL_2018][Bus.pt])
+  for i in range(300):
+    msgs = [packer.make_can_msg("Wheel_Speeds", 0, dict.fromkeys(("FL", "FR", "RL", "RR"), wheel_kph)),
+            packer.make_can_msg("Dash_State2", 0, {"UNITS": 1}),
+            packer.make_can_msg("ES_DashStatus", 2, {"Cruise_Set_Speed": set_mph})]
+    CS, _ = CI.update([(i * 10_000_000, msgs)])
+  return CS
+
+
+class TestTrueSpeed(unittest.TestCase):
+  def test_screen_shows_the_true_speed_and_vego_is_untouched(self):
+    for alpha_long in (False, True):
+      CS = state(alpha_long)
+      self.assertAlmostEqual(CS.vEgo, 80 / 3.6, delta=0.05)
+      self.assertAlmostEqual(CS.vEgoCluster, 80 / 3.6 / OVER, delta=0.05)
+
+  def test_set_speed_reads_as_the_dash_shows_it(self):
+    for alpha_long in (False, True):
+      self.assertAlmostEqual(state(alpha_long).cruiseState.speedCluster / MPH, 45, delta=0.1)
+
+  def test_only_openpilot_longitudinal_aims_at_the_corrected_speed(self):
+    self.assertAlmostEqual(state(False).cruiseState.speed / MPH, 45, delta=0.1)
+    self.assertAlmostEqual(state(True).cruiseState.speed / MPH, 45 * OVER, delta=0.1)
+
+  def test_no_set_speed_stays_none(self):
+    self.assertEqual(state(True, set_mph=0).cruiseState.speed, 0)
 
 
 class TestPrSuite(upstream.TestSubaruPreglobalLong):
