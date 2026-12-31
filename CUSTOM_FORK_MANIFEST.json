@@ -1,6 +1,6 @@
 {
-  "customization_sha256": "fd9d783c550f9944f281f705935b417090b6b8bcfd56a6f5976a96b1c1d957b0",
-  "generated_at": "2026-12-30T15:15:56+00:00",
+  "customization_sha256": "6f0662518bea72fc069752cfdfeb2f57d32269aac312cebe76ee7513ce925d4c",
+  "generated_at": "2026-12-31T13:49:49+00:00",
   "release_policy": "manual promotion from custompilot-staging to custompilot-stable",
   "schema": 1,
   "upstream": {

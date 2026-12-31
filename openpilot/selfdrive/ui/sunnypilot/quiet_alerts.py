@@ -1,7 +1,7 @@
 """Messages that show up on a dimmed screen without brightening it."""
 
-# Silent and routine: the driver's own blinker causes them. Blindspot and road edge warnings are not here
-QUIET_EVENTS = frozenset({"preLaneChangeLeft", "preLaneChangeRight", "laneChange", "laneTurnLeft", "laneTurnRight"})
+# Routine: the driver's own blinker causes them, and a road edge is plain to see. Blindspot warnings are not here
+QUIET_EVENTS = frozenset({"preLaneChangeLeft", "preLaneChangeRight", "laneChange", "laneChangeRoadEdge", "laneTurnLeft", "laneTurnRight"})
 
 
 def is_quiet(alert_type: str) -> bool:
