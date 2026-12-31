@@ -5,13 +5,15 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import time
 from dataclasses import dataclass
 from enum import StrEnum
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.cereal import custom
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.onroad.hud_renderer import UI_CONFIG
+from openpilot.selfdrive.ui.sunnypilot.onroad.car_set_speed import SetSpeedMotion, car_owns_set_speed, set_speed_kph
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 from openpilot.common.hardware import HARDWARE
@@ -25,6 +27,8 @@ METER_TO_FOOT = 3.28084
 METER_TO_MILE = 0.000621371
 AHEAD_THRESHOLD = 5
 SET_SPEED_NA = 255
+OFFSET_PILL_HEIGHT = 52
+OFFSET_PILL_GAP = 12
 KM_TO_MILE = 0.621371
 
 AssistState = custom.LongitudinalPlanSP.SpeedLimit.AssistState
@@ -113,6 +117,9 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
     self.is_cruise_set: bool = False
     self.is_cruise_available: bool = True
     self.set_speed: float = SET_SPEED_NA
+    self.car_owns_set_speed: bool = False
+    self._set_speed_motion = SetSpeedMotion()
+    self.set_speed_direction: int = 0
     self.speed: float = 0.0
     self.v_ego_cluster_seen: bool = False
 
@@ -127,7 +134,7 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
   def update(self):
     SpeedLimitAlertRenderer.update(self)
     sm = ui_state.sm
-    if sm.recv_frame["carState"] < ui_state.started_frame:
+    if not ui_state.received_since_started("carState"):
       self.set_speed = SET_SPEED_NA
       self.speed = 0.0
       return
@@ -166,6 +173,12 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
     self.set_speed = (
       controls_state.deprecated.vCruise if v_cruise_cluster == 0.0 else v_cruise_cluster
     )
+    self.car_owns_set_speed = car_owns_set_speed(ui_state.CP, ui_state.CP_SP)
+    if self.car_owns_set_speed:
+      self.set_speed = set_speed_kph(car_state, ui_state.CP, ui_state.CP_SP)
+      send_button = str(sm["selfdriveStateSP"].intelligentCruiseButtonManagement.sendButton)
+      self.set_speed_direction = self._set_speed_motion.update(car_state.cruiseState.enabled, round(car_state.cruiseState.speedCluster * self.speed_conv),
+                                                               {"increase": 1, "decrease": -1}.get(send_button, 0), time.monotonic())
     self.is_cruise_set = 0 < self.set_speed < SET_SPEED_NA
     self.is_cruise_available = self.set_speed != -1
 
@@ -183,16 +196,22 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
 
   def _render(self, rect: rl.Rectangle):
     width = UI_CONFIG.set_speed_width_metric if ui_state.is_metric else UI_CONFIG.set_speed_width_imperial
-    x = rect.x + 60 + width + 30 - 6
+    # the MAX box is only drawn when a set speed exists; otherwise the sign takes its place
+    x = rect.x + 60 + (width + 30 - 6 if self.is_cruise_set else 0)
     y = rect.y + 45 - 6
 
     sign_rect = rl.Rectangle(x, y, width, UI_CONFIG.set_speed_height + 6 * 2)
 
-    alpha = self._pre_active_fade.alpha
+    # flashing asks for a +/- press to confirm the new limit, which openpilot can't see on such a car
+    alpha = 1.0 if self.car_owns_set_speed else self._pre_active_fade.alpha
 
     if ui_state.speed_limit_mode != SpeedLimitMode.off:
       self._draw_sign_main(sign_rect, alpha)
-      if self.speed_limit_assist_state == AssistState.preActive:
+      if self.car_owns_set_speed:
+        if self.set_speed_direction:
+          self._draw_arrow(sign_rect, self.arrow_up if self.set_speed_direction > 0 else self.arrow_down, 255)
+        self._draw_ahead_info(sign_rect)
+      elif self.speed_limit_assist_state == AssistState.preActive:
         self._draw_pre_active_arrow(sign_rect)
       else:
         self._draw_ahead_info(sign_rect)
@@ -203,11 +222,6 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
     is_overspeed = has_limit and round(self.speed_limit_final_last) < round(self.speed)
 
     limit_str = str(round(self.speed_limit_last)) if has_limit else "---"
-    sub_text = ""
-    if self.speed_limit_offset != 0:
-      sign = "" if self.speed_limit_offset > 0 else "-"
-      sub_text = f"{sign}{round(abs(self.speed_limit_offset))}"
-
     txt_color = Colors.BLACK
     if speed_limit_warning_enabled and is_overspeed:
       txt_color = Colors.RED
@@ -215,29 +229,41 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
       txt_color = Colors.GREY
 
     if ui_state.is_metric:
-      self._render_vienna(rect, limit_str, sub_text, txt_color, has_limit, alpha)
+      self._render_vienna(rect, limit_str, txt_color, alpha)
     else:
-      self._render_mutcd(rect, limit_str, sub_text, txt_color, has_limit, alpha)
+      self._render_mutcd(rect, limit_str, txt_color, alpha)
+
+    if has_limit and self.speed_limit_offset != 0:
+      self._draw_offset_pill(rect, alpha)
+
+  def _draw_offset_pill(self, sign_rect, alpha):
+    """The limit plus the driver's offset: the speed the assist aims for"""
+    text = tr("up to {}").format(round(self.speed_limit_final_last))
+    pill = rl.Rectangle(sign_rect.x, sign_rect.y + sign_rect.height + OFFSET_PILL_GAP, sign_rect.width, OFFSET_PILL_HEIGHT)
+    rl.draw_rectangle_rounded(pill, 1.0, 10, rl.fade(Colors.BLACK, 0.65 * alpha))
+    self._draw_text_centered(self.font_demi, text, 34, rl.Vector2(pill.x + pill.width / 2, pill.y + pill.height / 2), rl.fade(Colors.WHITE, alpha))
 
   def _draw_pre_active_arrow(self, sign_rect):
     _, txt_icon, icon_alpha, _, _ = SpeedLimitAlertRenderer.speed_limit_pre_active_icon_helper(self)
     if icon_alpha > 0 and txt_icon != self.arrow_blank:
-      sign_margin = 12
-      arrow_spacing = int(sign_margin * 1.4)
-      arrow_x = sign_rect.x + sign_rect.width + arrow_spacing
-      arrow_y = sign_rect.y + (sign_rect.height - txt_icon.height) / 2
-      color = rl.Color(255, 255, 255, int(icon_alpha))
-      rl.draw_texture_ex(txt_icon, rl.Vector2(arrow_x, arrow_y), 0.0, 1.0, color)
+      self._draw_arrow(sign_rect, txt_icon, icon_alpha)
 
-  def _render_vienna(self, rect, val, sub, color, has_limit, alpha=1.0):
+  @staticmethod
+  def _draw_arrow(sign_rect, txt_icon, icon_alpha):
+    sign_margin = 12
+    arrow_spacing = int(sign_margin * 1.4)
+    arrow_x = sign_rect.x + sign_rect.width + arrow_spacing
+    arrow_y = sign_rect.y + (sign_rect.height - txt_icon.height) / 2
+    color = rl.Color(255, 255, 255, int(icon_alpha))
+    rl.draw_texture_ex(txt_icon, rl.Vector2(arrow_x, arrow_y), 0.0, 1.0, color)
+
+  def _render_vienna(self, rect, val, color, alpha=1.0):
     center = rl.Vector2(rect.x + rect.width / 2, rect.y + rect.height / 2)
     radius = (rect.width + 18) / 2
 
-    white = rl.color_alpha(Colors.WHITE, alpha)
-    red = rl.color_alpha(Colors.RED, alpha)
-    black = rl.color_alpha(Colors.BLACK, alpha)
-    dark_grey = rl.color_alpha(Colors.DARK_GREY, alpha)
-    text_color = rl.color_alpha(color, alpha)
+    white = rl.fade(Colors.WHITE, alpha)
+    red = rl.fade(Colors.RED, alpha)
+    text_color = rl.fade(color, alpha)
 
     rl.draw_circle_v(center, radius, white)
     rl.draw_ring(center, radius * 0.75, radius, 0, 360, 36, red)
@@ -245,21 +271,10 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
     font_size = 70 if len(val) >= 3 else 85
     self._draw_text_centered(self.font_bold, val, font_size, center, text_color)
 
-    if sub and has_limit:
-      s_radius = radius * 0.4
-      s_center = rl.Vector2(rect.x + rect.width - s_radius / 2, rect.y + s_radius / 2)
-
-      rl.draw_circle_v(s_center, s_radius, black)
-      rl.draw_ring(s_center, s_radius - 3, s_radius, 0, 360, 36, dark_grey)
-
-      font_scale = 0.5 if len(sub) < 3 else 0.45
-      self._draw_text_centered(self.font_bold, sub, int(s_radius * 2 * font_scale), s_center, white)
-
-  def _render_mutcd(self, rect, val, sub, color, has_limit, alpha=1.0):
-    white = rl.color_alpha(Colors.WHITE, alpha)
-    black = rl.color_alpha(Colors.BLACK, alpha)
-    dark_grey = rl.color_alpha(Colors.DARK_GREY, alpha)
-    text_color = rl.color_alpha(color, alpha)
+  def _render_mutcd(self, rect, val, color, alpha=1.0):
+    white = rl.fade(Colors.WHITE, alpha)
+    black = rl.fade(Colors.BLACK, alpha)
+    text_color = rl.fade(color, alpha)
 
     rl.draw_rectangle_rounded(rect, 0.35, 10, white)
 
@@ -274,17 +289,6 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
     self._draw_text_centered(self.font_demi, "LIMIT", 40, rl.Vector2(rect.x + rect.width / 2, rect.y + 80), black)
     self._draw_text_centered(self.font_bold, val, 90, rl.Vector2(rect.x + rect.width / 2, rect.y + 150), text_color)
 
-    if sub and has_limit:
-      box_sz = rect.width * 0.3
-      overlap = box_sz * 0.2
-      s_rect = rl.Rectangle(rect.x + rect.width - box_sz / 1.5 + overlap, rect.y - box_sz / 1.25 + overlap, box_sz, box_sz)
-
-      rl.draw_rectangle_rounded(s_rect, 0.35, 10, black)
-      rl.draw_rectangle_rounded_lines_ex(s_rect, 0.35, 10, 6, dark_grey)
-
-      f_scale = 0.6 if len(sub) < 3 else 0.475
-      self._draw_text_centered(self.font_bold, sub, int(box_sz * f_scale), rl.Vector2(s_rect.x + box_sz / 2, s_rect.y + box_sz / 2), white)
-
   def _draw_ahead_info(self, sign_rect):
     source_is_map = self.speed_limit_source == SpeedLimitSource.map
     valid = self.speed_limit_ahead_valid and self.speed_limit_ahead > 0 and self.speed_limit_ahead != self.speed_limit
@@ -292,7 +296,8 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
     if not (valid and source_is_map):
       return
 
-    rect = rl.Rectangle(sign_rect.x + (sign_rect.width - 170) / 2, sign_rect.y + sign_rect.height + 10, 170, 160)
+    pill_space = OFFSET_PILL_GAP + OFFSET_PILL_HEIGHT if self.speed_limit_offset != 0 else 0
+    rect = rl.Rectangle(sign_rect.x + (sign_rect.width - 170) / 2, sign_rect.y + sign_rect.height + 10 + pill_space, 170, 160)
     rl.draw_rectangle_rounded(rect, 0.35, 10, Colors.SUB_BG)
     rl.draw_rectangle_rounded_lines_ex(rect, 0.35, 10, 3, Colors.MUTCD_LINES)
 

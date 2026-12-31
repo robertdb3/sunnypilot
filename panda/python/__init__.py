@@ -1,6 +1,7 @@
 # python library to interface with panda
 import os
 import re
+import math
 import sys
 import time
 import usb1
@@ -17,7 +18,7 @@ from opendbc.car.structs import CarParams
 from .base import BaseHandle
 from .constants import BASEDIR, FW_PATH, McuType, compute_version_hash
 from .dfu import PandaDFU
-from .spi import PandaSpiHandle, PandaSpiException, PandaProtocolMismatch
+from .spi import PandaSpiHandle, PandaSpiException, PandaSpiNackResponse, PandaProtocolMismatch
 from .usb import PandaUsbHandle
 from .utils import logger
 
@@ -126,9 +127,11 @@ class Panda:
   USB_PIDS = (0xddee, 0xddcc)
   REQUEST_IN = usb1.ENDPOINT_IN | usb1.TYPE_VENDOR | usb1.RECIPIENT_DEVICE
   REQUEST_OUT = usb1.ENDPOINT_OUT | usb1.TYPE_VENDOR | usb1.RECIPIENT_DEVICE
+  FLASH_FILL = b"\xff\xde"  # thumb udf, the trap instruction gcc emits for __builtin_trap()
 
   # from https://github.com/commaai/openpilot/blob/103b4df18cbc38f4129555ab8b15824d1a672bdf/cereal/log.capnp#L648
   HW_TYPE_UNKNOWN = b'\x00'
+  HW_TYPE_DOS = b'\x06'
   HW_TYPE_RED_PANDA = b'\x07'
   HW_TYPE_TRES = b'\x09'
   HW_TYPE_CUATRO = b'\x0a'
@@ -146,11 +149,18 @@ class Panda:
   HEALTH_FLAG_HEARTBEAT_LOST = 1 << 4
   HEALTH_FLAG_SAFETY_RX_CHECKS_INVALID = 1 << 5
   HEALTH_FLAG_SOM_RESET_TRIGGERED = 1 << 6
+  HEALTH_FLAG_NMI_RESET = 1 << 7
+  HEALTH_FLAG_HARDFAULT_RESET = 1 << 8
+  HEALTH_FLAG_HEARTBEAT_DISABLED = 1 << 9
 
   H7_DEVICES = [HW_TYPE_RED_PANDA, HW_TYPE_TRES, HW_TYPE_CUATRO, HW_TYPE_BODY]
   SUPPORTED_DEVICES = H7_DEVICES
 
-  INTERNAL_DEVICES = (HW_TYPE_TRES, HW_TYPE_CUATRO)
+  F4_DEVICES = [HW_TYPE_DOS, ]
+  SUPPORTED_DEVICES = SUPPORTED_DEVICES + F4_DEVICES
+  NO_HW_TYPE_ENDPOINT = b'\xff\x00\xc1\x3e\xde\xad\xd0\x0d'
+
+  INTERNAL_DEVICES = (HW_TYPE_DOS, HW_TYPE_TRES, HW_TYPE_CUATRO)
 
   HARNESS_STATUS_NC = 0
   HARNESS_STATUS_NORMAL = 1
@@ -225,6 +235,7 @@ class Panda:
     self._serial = serial
     self._connect_serial = serial
     self._handle_open = True
+    self._mcu_type = self.get_mcu_type()
     self.health_version, self.can_version = self.get_packets_versions()
     logger.debug("connected")
 
@@ -249,10 +260,10 @@ class Panda:
     return isinstance(self._handle, PandaSpiHandle)
 
   @classmethod
-  def spi_connect(cls, serial, ignore_version=False):
+  def spi_connect(cls, serial):
     try:
       handle = PandaSpiHandle()
-      dat = handle.get_protocol_version()
+      dat = handle.get_info()
     except PandaSpiException:
       return None, None, None, False
 
@@ -261,15 +272,10 @@ class Panda:
     if pid not in (0xcc, 0xee):
       raise PandaProtocolMismatch(f"invalid bootstub status ({pid=}). reflash panda")
     bootstub = pid == 0xee
-    spi_version = dat[14]
 
     # did we get the right panda?
     if serial is not None and spi_serial != serial:
       return None, None, None, False
-
-    # ensure our protocol version matches the panda
-    if (not ignore_version) and spi_version != handle.PROTOCOL_VERSION:
-      raise PandaProtocolMismatch(f"panda protocol mismatch: expected {handle.PROTOCOL_VERSION}, got {spi_version}. reflash panda")
 
     # got a device and all good
     return None, handle, spi_serial, bootstub
@@ -348,7 +354,7 @@ class Panda:
 
   @classmethod
   def spi_list(cls):
-    _, _, serial, _ = cls.spi_connect(None, ignore_version=True)
+    _, _, serial, _ = cls.spi_connect(None)
     if serial is not None:
       return [serial, ]
     return []
@@ -413,6 +419,10 @@ class Panda:
     assert last_sector >= 1, "Binary too small? No sector to erase."
     assert last_sector < 7, "Binary too large! Risk of overwriting provisioning chunk."
 
+    # UM2331 FLASH_SM_6, executing unused flash in the erased sectors faults
+    erased_size = sum(mcu_type.config.sector_sizes[1:last_sector + 1])
+    code = code + (Panda.FLASH_FILL * (erased_size // len(Panda.FLASH_FILL)))[len(code):]
+
     # unlock flash
     logger.info("flash: unlocking")
     handle.controlWrite(Panda.REQUEST_IN, 0xb1, 0, 0, b'')
@@ -443,7 +453,7 @@ class Panda:
       return
 
     if not fn:
-      fn = os.path.join(FW_PATH, McuType.H7.config.app_fn)
+      fn = os.path.join(FW_PATH, self.get_mcu_type().config.app_fn)
     assert os.path.isfile(fn)
     logger.debug("flash: main version is %s", self.get_version())
     if not self.bootstub:
@@ -458,7 +468,7 @@ class Panda:
     logger.debug("flash: bootstub version is %s", self.get_version())
 
     # do flash
-    Panda.flash_static(self._handle, code, mcu_type=McuType.H7)
+    Panda.flash_static(self._handle, code, mcu_type=self.get_mcu_type())
 
     # reconnect
     if reconnect:
@@ -509,7 +519,7 @@ class Panda:
   def up_to_date(self, fn=None) -> bool:
     current = self.get_signature()
     if fn is None:
-      fn = os.path.join(FW_PATH, McuType.H7.config.app_fn)
+      fn = os.path.join(FW_PATH, self.get_mcu_type().config.app_fn)
     expected = Panda.get_signature_from_firmware(fn)
     return (current == expected)
 
@@ -549,6 +559,9 @@ class Panda:
       "sbu1_voltage_mV": a[17],
       "sbu2_voltage_mV": a[18],
       "som_reset_triggered": bool(flags & self.HEALTH_FLAG_SOM_RESET_TRIGGERED),
+      "nmi_reset": bool(flags & self.HEALTH_FLAG_NMI_RESET),
+      "hardfault_reset": bool(flags & self.HEALTH_FLAG_HARDFAULT_RESET),
+      "heartbeat_disabled": bool(flags & self.HEALTH_FLAG_HEARTBEAT_DISABLED),
       "sound_output_level": a[19],
       "temperature": a[20] - 40.0,
       "controls_allowed_lateral": a[21] & 1,
@@ -615,7 +628,18 @@ class Panda:
     return bytes(part_1 + part_2)
 
   def get_type(self):
-    return self._handle.controlRead(Panda.REQUEST_IN, 0xc1, 0, 0, 0x40)
+    ret = self._handle.controlRead(Panda.REQUEST_IN, 0xc1, 0, 0, 0x40)
+
+    # the first C3 bootstubs don't have this endpoint, slightly newer ones have the type in bcdDevice, 0x2300 is the old constant
+    if self.bootstub and ret.startswith(self.NO_HW_TYPE_ENDPOINT) and (bcd := self._handle.get_bcd_device()) != 0x2300:
+      ret = bytes([bcd >> 8])
+    return ret
+
+  def get_mcu_type(self) -> McuType:
+    hw_type = self.get_type()
+    # all H7 bootstubs report their type
+    is_f4 = hw_type in self.F4_DEVICES or (self.bootstub and hw_type.startswith(self.NO_HW_TYPE_ENDPOINT))
+    return McuType.F4 if is_f4 else McuType.H7
 
   def get_packets_versions(self):
     dat = self._handle.controlRead(Panda.REQUEST_IN, 0xdd, 0, 0, 8)
@@ -643,7 +667,7 @@ class Panda:
     return self._serial
 
   def get_dfu_serial(self):
-    return PandaDFU.st_serial_to_dfu_serial(self._serial, McuType.H7)
+    return PandaDFU.st_serial_to_dfu_serial(self._serial, self._mcu_type)
 
   def get_uid(self):
     """
@@ -670,6 +694,30 @@ class Panda:
   def enter_stop_mode(self):
     self._handle.controlWrite(Panda.REQUEST_OUT, 0xb5, 0, 0, b'', expect_disconnect=True)
 
+  def inject_fault(self, fault_bit):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xea, fault_bit, 0, b'')
+
+  def inject_hardfault(self):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xeb, 0, 0, b'', expect_disconnect=True)
+
+  def inject_interrupt_fault(self, test, param=0):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xef, test, param, b'')
+
+  def inject_nmi(self):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xec, 0, 0, b'', expect_disconnect=True)
+
+  def inject_mpu_fault(self, lateral=False):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xee, int(lateral), 0, b'', expect_disconnect=True)
+
+  def inject_stack_overflow(self):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xf0, 0, 0, b'', expect_disconnect=True)
+
+  def inject_self_test_failure(self, test):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xed, test, 0, b'')
+
+  def inject_readback_fault(self, test):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xf5, test, 0, b'')
+
   def set_safety_mode(self, mode=CarParams.SafetyModel.silent, param=0):
     self._handle.controlWrite(Panda.REQUEST_OUT, 0xdc, mode, param, b'')
 
@@ -679,10 +727,6 @@ class Panda:
   def set_can_loopback(self, enable):
     # set can loopback mode for all buses
     self._handle.controlWrite(Panda.REQUEST_OUT, 0xe5, int(enable), 0, b'')
-
-  def set_can_enable(self, bus_num, enable):
-    # sets the can transceiver enable pin
-    self._handle.controlWrite(Panda.REQUEST_OUT, 0xf4, int(bus_num), int(enable), b'')
 
   def set_can_speed_kbps(self, bus, speed):
     self._handle.controlWrite(Panda.REQUEST_OUT, 0xde, bus, int(speed * 10), b'')
@@ -702,16 +746,27 @@ class Panda:
   # libusb will try to send it again, with a max timeout.
   # Timeout is in ms. If set to 0, the timeout is infinite.
   CAN_SEND_TIMEOUT_MS = 10
+  # over SPI, a NACK comes back right away. this is how long we wait before trying that chunk again
+  CAN_SEND_RETRY_S = 1e-3
 
   def can_reset_communications(self):
     self._handle.controlWrite(Panda.REQUEST_OUT, 0xc0, 0, 0, b'')
 
   @ensure_can_packet_version
   def can_send_many(self, arr, *, fd=False, timeout=CAN_SEND_TIMEOUT_MS):
-    snds = pack_can_buffer(arr, chunk=(not self.spi), fd=fd)
+    deadline = time.monotonic() + (timeout * 1e-3 if timeout != 0 else math.inf)
+    snds = pack_can_buffer(arr, chunk=True, fd=fd)
     for tx in snds:
       while len(tx) > 0:
-        bs = self._handle.bulkWrite(3, tx, timeout=timeout)
+        try:
+          bs = self._handle.bulkWrite(3, tx, timeout=timeout)
+        except PandaSpiNackResponse:
+          # the panda's CAN TX buffers are full. try this chunk again if there's time for it,
+          # so a timeout of one retry period or less means a single attempt
+          if time.monotonic() + self.CAN_SEND_RETRY_S > deadline:
+            raise
+          time.sleep(self.CAN_SEND_RETRY_S)
+          continue
         tx = tx[bs:]
 
   def can_send(self, addr, dat, bus, *, fd=False, timeout=CAN_SEND_TIMEOUT_MS):
@@ -751,8 +806,8 @@ class Panda:
       ret.extend(dat)
     return bytes(ret)
 
-  def send_heartbeat(self, engaged=True):
-    self._handle.controlWrite(Panda.REQUEST_OUT, 0xf3, engaged, 0, b'')
+  def send_heartbeat(self, engaged=True, engaged_mads=False):
+    self._handle.controlWrite(Panda.REQUEST_OUT, 0xf3, engaged, engaged_mads, b'')
 
   # disable heartbeat checks for use outside of openpilot
   # sending a heartbeat will reenable the checks

@@ -102,14 +102,6 @@ class VisualsLayout(Widget):
            "A driver aid, not legal advice: your car's speed will differ from an officer's radar."),
         None,
       ),
-      "Scene3D": (
-        lambda: tr("3D Driving Scene"),
-        tr("Replace the camera view with a rendered 3D scene: your car, the road, lane lines, "
-           "the planned path, and any vehicles the model actually detects ahead. Only measured "
-           "objects are drawn \u2014 nothing is shown behind you, and a blind spot appears as a "
-           "zone rather than a car, because the sensor reports presence and not position."),
-        None,
-      ),
       "MapPanel": (
         lambda: tr("Map Panel"),
         tr("Show a heading-up map in the corner of the driving screen. It is drawn from the offline " +

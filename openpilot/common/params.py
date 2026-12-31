@@ -105,7 +105,6 @@ CPP_2_PYTHON = {
 # Keep this list narrow so misspelled parameter names still fail loudly.
 CUSTOM_PARAM_SPECS = {
   b"MapPanel": (ParamKeyType.BOOL, b"0", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
-  b"Scene3D": (ParamKeyType.BOOL, b"0", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
   b"RecklessWatch": (ParamKeyType.BOOL, b"0", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
   b"RecklessWatchThresholdMph": (ParamKeyType.INT, b"82", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
   b"MapPanelZoom": (ParamKeyType.INT, b"1", ParamKeyFlag.PERSISTENT | ParamKeyFlag.BACKUP),
@@ -222,7 +221,9 @@ class Params:
         keys.append(_copy_string(params_key_at(self.p, i)))
       keys.extend(k for k in CUSTOM_PARAM_SPECS if k not in keys)
       return keys
-    max_keys = 1024
+    max_keys = params_keys_size(self.p)
+    if max_keys == 0:
+      return []
     buf = (ParamsBuffer * max_keys)()
     count = params_keys_by_flag(self.p, int(flag), buf, max_keys)
     keys = [_copy_string(buf[i]) for i in range(min(count, max_keys))]

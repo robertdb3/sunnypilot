@@ -4,12 +4,21 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import pyray as rl
+import raylib_nb as rl
 
+from openpilot.cereal import log
+from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import get_bottom_dev_ui_offset
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
+
+FONT_SIZE = 44
+PILL_HEIGHT = 64
+PILL_PADDING = 70
+BOTTOM_MARGIN = 28
+TORQUE_BAR_HEIGHT = 110
+MAX_WIDTH = 0.45  # of the screen: clear of the driver monitoring icon and the map panel
 
 
 class RoadNameRenderer(Widget):
@@ -21,7 +30,7 @@ class RoadNameRenderer(Widget):
 
   def update(self):
     sm = ui_state.sm
-    if sm.recv_frame["carState"] < ui_state.started_frame:
+    if not ui_state.received_since_started("carState"):
       return
 
     self.is_metric = ui_state.is_metric
@@ -33,24 +42,20 @@ class RoadNameRenderer(Widget):
   def _render(self, rect: rl.Rectangle):
     if not self.road_name or not ui_state.road_name_toggle:
       return
+    if ui_state.sm['selfdriveState'].alertSize != log.SelfdriveState.AlertSize.none:
+      return  # alerts use this space
 
     text = self.road_name
-    text_size = measure_text_cached(self.font_demi, text, 46)
+    size = measure_text_cached(self.font_demi, text, FONT_SIZE)
+    max_text_width = rect.width * MAX_WIDTH - PILL_PADDING
+    while size.x > max_text_width and len(text) > 4:
+      text = text.removesuffix("...")[:-1].rstrip() + "..."
+      size = measure_text_cached(self.font_demi, text, FONT_SIZE)
 
-    padding = 40
-    rect_width = max(200, min(text_size.x + padding, rect.width - 40))
+    width = size.x + PILL_PADDING
+    bottom = rect.y + rect.height - BOTTOM_MARGIN - get_bottom_dev_ui_offset() - (TORQUE_BAR_HEIGHT if ui_state.torque_bar else 0)
+    pill = rl.Rectangle(rect.x + rect.width / 2 - width / 2, bottom - PILL_HEIGHT, width, PILL_HEIGHT)
+    rl.draw_rectangle_rounded(pill, 1.0, 10, rl.Color(0, 0, 0, 150))
 
-    road_rect = rl.Rectangle(rect.x + rect.width / 2 - rect_width / 2, rect.y - 4, rect_width, 60)
-
-    rl.draw_rectangle_rounded(road_rect, 0.2, 10, rl.Color(0, 0, 0, 120))
-
-    max_text_width = road_rect.width - 20
-    if text_size.x > max_text_width:
-      while text_size.x > max_text_width and len(text) > 3:
-        text = text[:-1]
-        text_size = measure_text_cached(self.font_demi, text + "...", 46)
-      text = text + "..."
-
-    sz = measure_text_cached(self.font_demi, text, 46)
-    origin = rl.Vector2(road_rect.x + road_rect.width / 2 - sz.x / 2, road_rect.y + road_rect.height / 2 - sz.y / 2)
-    rl.draw_text_ex(self.font_demi, text, origin, 46, 0, rl.Color(255, 255, 255, 200))
+    origin = rl.Vector2(pill.x + pill.width / 2 - size.x / 2, pill.y + pill.height / 2 - size.y / 2)
+    rl.draw_text_ex(self.font_demi, text, origin, FONT_SIZE, 0, rl.Color(255, 255, 255, 225))

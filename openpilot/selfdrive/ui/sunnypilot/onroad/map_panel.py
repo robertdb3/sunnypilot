@@ -9,15 +9,15 @@ See the LICENSE.md file in the root directory for more details.
 # with no signal. Geometry comes from openpilot.sunnypilot.mapd.offline_map on a worker
 # thread; everything here is projection and drawing.
 #
-# Points are projected with one vectorised numpy pass and memmoved straight into a Vector2
-# buffer -- raylib's Vector2 is two float32s, so a float32 (N, 2) array is bit-identical and
-# needs no per-point Python work. Only the per-way draw_line_strip calls are interpreted,
-# and MAX_DRAWN_WAYS bounds those.
+# Points are projected with one vectorised numpy pass into a float32 (N, 2) array, and each way
+# is drawn by handing its slice of that array to draw_spline_linear, which takes numpy points
+# directly, so there is no per-point Python work. Only the per-way calls are interpreted, and
+# MAX_DRAWN_WAYS bounds those.
 
 import math
 
 import numpy as np
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.mapd.offline_map import OfflineMapLoader
@@ -36,8 +36,8 @@ DEFAULT_ZOOM = 1
 # how much of the panel sits ahead of the car: 0.5 centres it, higher pushes it down
 FORWARD_BIAS = 0.68
 
-# hard ceilings per frame. Segments are what actually costs: each one is a draw_line_ex
-# call, so this is the number that protects the frame rate, not the way count.
+# hard ceilings per frame. The UI rasterises on the CPU, so the segments drawn are what
+# actually costs; this is the number that protects the frame rate, not the way count.
 MAX_DRAWN_WAYS = 400
 MAX_DRAWN_SEGMENTS = 1200
 
@@ -66,7 +66,7 @@ NO_FIX_COLOR = rl.Color(200, 200, 200, 150)
 
 def project(points: np.ndarray, lat0: float, lon0: float, bearing_deg: float,
             metres_per_px: float, cx: float, cy: float) -> np.ndarray:
-  """Project lat/lon to heading-up panel pixels. Returns float32 (N, 2), ready to memmove.
+  """Project lat/lon to heading-up panel pixels. Returns float32 (N, 2).
 
   Local equirectangular about (lat0, lon0), which is well under a pixel of error at the
   couple-of-km radius this draws. Bearing is degrees clockwise from north; the car's
@@ -127,9 +127,6 @@ class MapPanelRenderer(Widget):
     self._bearing = 0.0
     self._has_fix = False
 
-    self._buf = rl.ffi.new("Vector2[]", 1)
-    self._buf_len = 1
-
   def _gps(self):
     """Newest valid fix. A 3X publishes gpsLocation (qcom) or gpsLocationExternal (ublox)
     depending on hardware, so take whichever socket is actually alive."""
@@ -166,11 +163,6 @@ class MapPanelRenderer(Widget):
     self._bearing = fix.bearingDeg
     self._loader.update_position(self._lat, self._lon)
 
-  def _ensure_buffer(self, n: int) -> None:
-    if n > self._buf_len:
-      self._buf = rl.ffi.new("Vector2[]", n)
-      self._buf_len = n
-
   def _render(self, rect: rl.Rectangle):
     if not ui_state.map_panel:
       return
@@ -182,7 +174,7 @@ class MapPanelRenderer(Widget):
     )
 
     rl.draw_rectangle_rounded(panel, CORNER_ROUNDNESS, 12, BACKGROUND)
-    rl.draw_rectangle_rounded_lines(panel, CORNER_ROUNDNESS, 12, BORDER)
+    rl.draw_rectangle_rounded_lines_ex(panel, CORNER_ROUNDNESS, 12, 1.0, BORDER)
 
     cx = panel.x + panel.width / 2.0
     cy = panel.y + panel.height * FORWARD_BIAS
@@ -210,17 +202,11 @@ class MapPanelRenderer(Widget):
     if len(idx) == 0:
       return
 
-    # one copy of every projected point into the C buffer, then index into it per segment.
-    # draw_line_ex rather than draw_line_strip: the strip is always hairline, and GLES
-    # commonly ignores glLineWidth, so thickness has to come from geometry.
-    self._ensure_buffer(len(xy))
-    rl.ffi.memmove(self._buf, rl.ffi.from_buffer(xy), xy.nbytes)
-
+    # one thick polyline per way, straight from its slice of the projected points
     starts, counts, classes = data.starts, data.counts, data.classes
     styles = ROAD_STYLES
     last = len(styles) - 1
-    buf = self._buf
-    draw = rl.draw_line_ex
+    draw = rl.draw_spline_linear
     budget = MAX_DRAWN_SEGMENTS
 
     for i in idx:
@@ -232,15 +218,14 @@ class MapPanelRenderer(Widget):
       color, width = styles[min(int(classes[i]), last)]
       start = int(starts[i])
       n = min(n, budget + 1)
-      for j in range(start, start + n - 1):
-        draw(buf[j], buf[j + 1], width, color)
+      draw(xy[start:start + n], n, width, color)
       budget -= n - 1
 
   @staticmethod
   def _draw_car(cx: float, cy: float) -> None:
-    rl.draw_triangle(
+    # counter-clockwise on screen: the rasteriser culls clockwise triangles
+    rl.draw_triangle_fan([
       rl.Vector2(cx, cy - 15),
       rl.Vector2(cx - 10, cy + 11),
       rl.Vector2(cx + 10, cy + 11),
-      CAR_COLOR,
-    )
+    ], 3, CAR_COLOR)

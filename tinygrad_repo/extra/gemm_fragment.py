@@ -38,7 +38,7 @@ def alloc_shared(shape:tuple[int, ...], dtype:DType, slot:int) -> UOp:
 def alloc_fragment(shape:tuple[int, ...], dtype:DType, slot:int, axes:tuple[int, ...], rngs:tuple[UOp, ...]) -> UOp:
   """T.alloc_fragment: per-thread REG fragment + UNSHARD over the LOCAL thread grid."""
   assert len(axes) == len(rngs)
-  assert all(tnum.op is Ops.RANGE and tnum.arg[-1] is AxisType.LOCAL for tnum in rngs), "fragments shard over LOCAL ranges"
+  assert all(tnum.op is Ops.RANGE and tnum.axis_type is AxisType.LOCAL for tnum in rngs), "fragments shard over LOCAL ranges"
   by_axis = dict(zip(axes, rngs))
   shard_shape = tuple(s // (int(by_axis[i].vmax)+1) if i in by_axis else s for i, s in enumerate(shape))
   fragment = UOp.placeholder(shard_shape, dtype, slot, AddrSpace.REG)
@@ -82,7 +82,7 @@ def matmul_relu_kernel(c:UOp, a:UOp, b:UOp) -> UOp:
   C_local = C_local.after(C_local.store(0.0))
 
   # for ko in T.Pipelined(T.ceildiv(K, BLOCK_K), num_stages=3):
-  ko = UOp.range(cdiv(K, BLOCK_K), 6, AxisType.LOOP)
+  ko = UOp.range(cdiv(K, BLOCK_K), 6)
 
   # index the outer matrices
   a = a.rearrange("(m bm) (k bk) -> m k bm bk", bm=BLOCK_M, bk=BLOCK_K)[by, ko]
@@ -95,8 +95,8 @@ def matmul_relu_kernel(c:UOp, a:UOp, b:UOp) -> UOp:
   B_shared = B_shared.after(with_threads(B_shared).store(with_threads(b)))
 
   # T.gemm(A_shared, B_shared, C_local), no WMMA
-  kk = UOp.range(BLOCK_K, 11, AxisType.LOOP)
-  ir = UOp.range(TM, 12, AxisType.LOOP)
+  kk = UOp.range(BLOCK_K, 11)
+  ir = UOp.range(TM, 12)
   jj = UOp.range(TN, 13, AxisType.UPCAST)
   acc = C_local.after(kk)[ir, ty, tx, jj] + A_shared[ir*TM + ty, kk].cast(dtypes.float32) * B_shared[kk, tx*TN + jj].cast(dtypes.float32)
   # closing the ko loop here too; codegen adds the barrier so no thread overwrites the tiles while others still read them

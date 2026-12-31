@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_CONFIG_H
+#define BOARD_CONFIG_H
 
 #include <stdbool.h>
 
@@ -19,8 +20,11 @@
 // platform includes
 #ifdef STM32H7
   #include "board/stm32h7/stm32h7_config.h"
+#elif defined(STM32F4)
+  #include "board/stm32f4/stm32f4_config.h"
 #else
-  // TODO: uncomment this, cppcheck complains
   // building for tests
-  //#include "fake_stm.h"
+  #include "board/fake_stm.h"
 #endif
+
+#endif  // BOARD_CONFIG_H

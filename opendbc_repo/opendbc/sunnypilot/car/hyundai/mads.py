@@ -72,7 +72,7 @@ class MadsCarController:
 
     return lfa_icon
 
-  def update(self, CP: structs.CarParams, CC: structs.CarControl, CC_SP: structs.CarControlSP, frame: int) -> None:
+  def update_mads(self, CP: structs.CarParams, CC: structs.CarControl, CC_SP: structs.CarControlSP, frame: int) -> None:
     self.mads = self.mads_status_update(CC, CC_SP, frame)
     self.lkas_icon = self.create_lkas_icon(CP, CC.enabled)
     self.lfa_icon = self.create_lfa_icon(CC.enabled)
@@ -82,10 +82,6 @@ class MadsCarState(MadsCarStateBase):
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParams):
     super().__init__(CP, CP_SP)
     self.main_cruise_enabled: bool = False
-
-  @staticmethod
-  def get_parser(CP, CP_SP, pt_messages) -> None:
-    pass
 
   def get_main_cruise(self, ret: structs.CarState) -> bool:
     if self.CP_SP.flags & HyundaiFlagsSP.LONGITUDINAL_MAIN_CRUISE_TOGGLEABLE:

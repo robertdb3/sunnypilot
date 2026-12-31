@@ -4,28 +4,12 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import pyray as rl
+import raylib_nb as rl
 from dataclasses import dataclass
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.text_measure import measure_text_cached
-
-
-def _roll(sm) -> float:
-  """Read roll across the liveParameters -> vehicleParameters schema transition."""
-  for service in ("vehicleParameters", "liveParameters"):
-    if service in sm.valid and sm.valid[service]:
-      return float(sm[service].roll)
-  return 0.0
-
-
-def _torque_params(sm):
-  """Read torque learning across the lateralTorqueParameters/liveTorqueParameters rename."""
-  for service in ("lateralTorqueParameters", "liveTorqueParameters"):
-    if service in sm.valid:
-      return sm[service]
-  raise KeyError("no torque-parameter service subscribed")
 
 
 @dataclass
@@ -152,7 +136,7 @@ class DesiredSteeringAngleElement(LateralControlElement):
     controls_state = sm['controlsState']
     lat_active = sm['carControl'].latActive
     angle_steers = car_state.steeringAngleDeg
-    steer_angle_desired = controls_state.lateralControlState.angleState.steeringAngleDeg
+    steer_angle_desired = controls_state.lateralControlState.angleState.steeringAngleDesiredDeg
 
     value = f"{steer_angle_desired:.1f}°" if lat_active else "-"
 
@@ -176,7 +160,7 @@ class ActualLateralAccelElement(LateralControlElement):
     controls_state = sm['controlsState']
     curvature = controls_state.curvature
     v_ego = sm['carState'].vEgo
-    roll = _roll(sm)
+    roll = sm['vehicleParameters'].roll if sm.valid['vehicleParameters'] else 0.0
     lat_active = sm['carControl'].latActive
     steer_override = sm['carState'].steeringPressed
 
@@ -195,7 +179,7 @@ class DesiredLateralAccelElement(LateralControlElement):
     controls_state = sm['controlsState']
     desired_curvature = controls_state.desiredCurvature
     v_ego = sm['carState'].vEgo
-    roll = _roll(sm)
+    roll = sm['vehicleParameters'].roll if sm.valid['vehicleParameters'] else 0.0
     lat_active = sm['carControl'].latActive
     steer_override = sm['carState'].steeringPressed
 
@@ -266,7 +250,7 @@ class FrictionCoefficientElement:
     if ui_state.enforce_torque_control and ui_state.custom_torque_params and ui_state.torque_override_enabled:
       return UiElement(f"{ui_state.torque_override_friction:.3f}", "FRIC.", self.unit, rl.WHITE)
 
-    ltp = _torque_params(sm)
+    ltp = sm['lateralTorqueParameters']
     value = f"{ltp.frictionCoefficientFiltered:.3f}"
     color = rl.Color(0, 255, 0, 255) if ltp.valid else rl.WHITE
     return UiElement(value, "FRIC.", self.unit, color)
@@ -280,7 +264,7 @@ class LatAccelFactorElement:
     if ui_state.enforce_torque_control and ui_state.custom_torque_params and ui_state.torque_override_enabled:
       return UiElement(f"{ui_state.torque_override_lat_accel_factor:.3f}", "L.A.F.", self.unit, rl.WHITE)
 
-    ltp = _torque_params(sm)
+    ltp = sm['lateralTorqueParameters']
     value = f"{ltp.latAccelFactorFiltered:.3f}"
     color = rl.Color(0, 255, 0, 255) if ltp.valid else rl.WHITE
     return UiElement(value, "L.A.F.", self.unit, color)
