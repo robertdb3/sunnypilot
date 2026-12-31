@@ -32,15 +32,24 @@ def alerts() -> dict[str, list[str]]:
 class TestQuietAlerts(unittest.TestCase):
   def test_quiet_events_are_silent_and_routine(self):
     table = alerts()
-    for event in quiet_alerts.QUIET_EVENTS:
+    for event in quiet_alerts.QUIET_EVENTS - {"laneChangeRoadEdge"}:
       self.assertTrue(table.get(event), event)
       for alert in table[event]:
         self.assertIn("AlertStatus.normal", alert, event)
         self.assertIn("AudibleAlert.none", alert, event)
 
+  def test_road_edge_is_quiet_and_low_priority(self):
+    # it chimes, so the driver still hears it; anything more urgent than that must brighten the screen again
+    self.assertTrue(quiet_alerts.is_quiet("laneChangeRoadEdge/warning"))
+    table = alerts()["laneChangeRoadEdge"]
+    self.assertTrue(table)
+    for alert in table:
+      self.assertIn("AlertStatus.userPrompt", alert)
+      self.assertIn("Priority.LOW", alert)
+
   def test_warnings_still_brighten(self):
     table = alerts()
-    for event in ("laneChangeBlocked", "laneChangeRoadEdge", "steerSaturated"):
+    for event in ("laneChangeBlocked", "steerSaturated"):
       self.assertIn(event, table)
       self.assertFalse(quiet_alerts.is_quiet(f"{event}/warning"))
     self.assertFalse(quiet_alerts.is_quiet(""))
